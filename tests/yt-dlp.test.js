@@ -30,14 +30,16 @@ test('parseSha256Sum matches exact asset filename', () => {
   assert.equal(parseSha256Sum(body, 'yt-dlp_macos'), null);
 });
 
-test('extractYouTubeVideoId handles single video URLs and skips playlists', () => {
+test('extractYouTubeVideoId handles single video URLs (including watch+list) and skips playlist pages', () => {
   assert.equal(extractYouTubeVideoId('https://youtu.be/QLJSDPC9Wks'), 'QLJSDPC9Wks');
   assert.equal(extractYouTubeVideoId('https://www.youtube.com/watch?v=QLJSDPC9Wks'), 'QLJSDPC9Wks');
   assert.equal(extractYouTubeVideoId('https://music.youtube.com/watch?v=QLJSDPC9Wks&t=30'), 'QLJSDPC9Wks');
   assert.equal(extractYouTubeVideoId('https://www.youtube.com/shorts/QLJSDPC9Wks'), 'QLJSDPC9Wks');
   assert.equal(extractYouTubeVideoId('https://www.youtube.com/live/QLJSDPC9Wks'), 'QLJSDPC9Wks');
   assert.equal(extractYouTubeVideoId('https://www.youtube.com/embed/QLJSDPC9Wks'), 'QLJSDPC9Wks');
-  assert.equal(extractYouTubeVideoId('https://www.youtube.com/watch?v=V9PVRfjEBTI&list=RDKhqNTjbQ71A&index=10'), null);
+  assert.equal(extractYouTubeVideoId('https://www.youtube.com/watch?v=V9PVRfjEBTI&list=RDKhqNTjbQ71A&index=10'), 'V9PVRfjEBTI');
+  assert.equal(extractYouTubeVideoId('https://www.youtube.com/watch?v=V9PVRfjEBTI&list=PL1234567890&index=2'), 'V9PVRfjEBTI');
+  assert.equal(extractYouTubeVideoId('https://youtu.be/QLJSDPC9Wks?list=RD123456'), 'QLJSDPC9Wks');
   assert.equal(extractYouTubeVideoId('https://www.youtube.com/playlist?list=PL1234567890'), null);
   assert.equal(extractYouTubeVideoId('not a url'), null);
 });

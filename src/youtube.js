@@ -42,7 +42,6 @@ export function extractYouTubeVideoId(input) {
   if (!isYouTubeUrl(input)) return null;
   try {
     const parsed = new URL(input.trim());
-    if (parsed.searchParams.has("list")) return null;
     const host = parsed.hostname.toLowerCase();
     let candidate = null;
     if (host === "youtu.be") {
@@ -376,15 +375,18 @@ export async function resolveYouTube(input, requestedBy, maxTracks = config.maxQ
     }
   }
 
-  const target = isUrl ? trimmed : `ytsearch1:${trimmed}`;
+  const effectiveLimit = videoId ? 1 : limit;
+  const target = videoId
+    ? `https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}`
+    : (isUrl ? trimmed : `ytsearch1:${trimmed}`);
 
   const data = await runYtDlpJson([
     "--dump-single-json",
-    "--flat-playlist",
+    ...(videoId ? ["--no-playlist"] : ["--flat-playlist"]),
     "--skip-download",
     "--no-check-formats",
     "--playlist-end",
-    String(limit),
+    String(effectiveLimit),
     "--",
     target,
   ], signal);
@@ -392,7 +394,7 @@ export async function resolveYouTube(input, requestedBy, maxTracks = config.maxQ
   const rawEntries = Array.isArray(data?.entries) ? data.entries : [data];
   const tracks = [];
   for (const entry of rawEntries) {
-    if (tracks.length >= limit) break;
+    if (tracks.length >= effectiveLimit) break;
     const normalized = normalizeYouTubeEntry(entry, requestedBy);
     if (normalized) tracks.push(normalized);
   }
