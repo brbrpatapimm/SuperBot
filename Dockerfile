@@ -17,7 +17,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /app
 
 COPY package.json package-lock.json ./
-RUN npm ci --omit=dev --include=optional
+RUN npm ci --omit=dev --omit=optional
 RUN node --input-type=module -e "import '@discordjs/voice'" && yt-dlp --version && ffmpeg -version
 
 COPY src ./src

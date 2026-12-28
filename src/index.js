@@ -87,7 +87,20 @@ async function handlePlay(interaction) {
     const label = String(result.label).slice(0, 250);
     const note = music.failed.has(id) ? ' Session storage is pending.' : '';
     job.release();
-    await interaction.editReply('Added to queue: ' + info.addedCount + ' track(s) from ' + label + '.' + note);
+    const first = result.tracks[0];
+    const pausedNote = queue.paused ? ' Session is paused — use `/resume` to play.' : '';
+    let reply;
+    if (info.addedCount === 1 && first) {
+      const title = String(first.title).slice(0, 250);
+      const dur = formatDuration(first.durationSec);
+      reply = !queue.paused && info.started
+        ? `Playing **${title}** (${dur}).`
+        : `Added to queue (#${info.position}): **${title}** (${dur}).${pausedNote}`;
+    } else {
+      const extra = info.truncated ? ` (capped at ${config.maxQueueSize})` : '';
+      reply = `Added **${info.addedCount} tracks** from **${label}** to the queue${extra}.${pausedNote}`;
+    }
+    await interaction.editReply(reply + note);
   } catch (error) {
     if (error.name === 'AbortError' && job.signal.aborted) throw Error('Request cancelled.');
     throw error;
@@ -212,9 +225,9 @@ client.on(Events.InteractionCreate, async (interaction) => {
       case "stop": {
         const target = music.channel(id);
         if (!target) throw Error('No active session or search.');
-        const orphan = !queue && !interaction.guild.channels.cache.has(target);
+        const detached = !queue;
         const admin = interaction.memberPermissions?.has(PermissionsBitField.Flags.ManageGuild);
-        if (interaction.member?.voice?.channelId !== target && !(orphan && admin)) {
+        if (interaction.member?.voice?.channelId !== target && !(detached && admin)) {
           throw Error('Join the voice channel for this session first.');
         }
         const stopped = music.stop(id);

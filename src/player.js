@@ -299,12 +299,12 @@ export class GuildQueue {
     return this.tracks.length;
   }
 
-  destroy(preserve = false) {
+  destroy(preserve = false, { cancelJobs = true } = {}) {
     if (this.destroyed) return;
     if (preserve && (this.current || this.tracks.length)) this.persist();
     else if (!preserve) this.manager.clear(this.guildId);
     clearTimeout(this.emptyTimer);
-    this.manager.jobs.cancel(this.guildId);
+    if (cancelJobs) this.manager.jobs.cancel(this.guildId);
     this.destroyed = true;
     this.clearIdleTimer();
     this.cleanupActiveStream();

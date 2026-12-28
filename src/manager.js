@@ -109,7 +109,7 @@ export class MusicManager {
       }
       return q;
     } catch (err) {
-      if (fresh) q.destroy(true);
+      if (fresh) q.destroy(true, { cancelJobs: false });
       throw err;
     }
   }

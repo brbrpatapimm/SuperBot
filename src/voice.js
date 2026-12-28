@@ -42,7 +42,7 @@ export async function connectVoice(queue, channel) {
     connection.subscribe(queue.player);
     await entersState(connection, Status.Ready, 15000);
   } catch {
-    queue.destroy(true);
+    queue.destroy(true, { cancelJobs: false });
     throw Error('Could not join voice. Check the Connect and Speak permissions.');
   }
 }

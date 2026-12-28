@@ -1,3 +1,6 @@
+import http from 'node:http';
+import net from 'node:net';
+import { monitor } from '../src/health.js';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { EventEmitter } from 'node:events';
@@ -229,4 +232,93 @@ test('recovery starts active session once only when a listener remains', async t
   await Promise.all([manager.recover(client),manager.recover(client)]);
   assert.deepEqual(played,[['a',23]]);
   assert.deepEqual(manager.get('g').tracks.map(t=>t.title),['b']);
+});
+
+test('pipeline logs last stderr line on unexpected exit and stays silent on abort', () => {
+  const slots = new Slots(1);
+  const logs = [];
+  const children = [];
+  const launch = () => {
+    const p = Object.assign(new EventEmitter(), {
+      stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
+      kill() { this.emit('close', null); }
+    });
+    children.push(p);
+    return p;
+  };
+  openPipeline('a', 'b', 'x', slots, { launch, onLog: msg => logs.push(msg) });
+  children[0].stderr.write('first warning\nHTTP Error 403: Forbidden\n');
+  children[0].emit('close', 1);
+  assert.equal(logs.length, 1);
+  assert.match(logs[0], /^\[yt-dlp\] exit 1: HTTP Error 403: Forbidden$/);
+  assert.equal(slots.used, 0);
+
+  const controller = new AbortController();
+  children.length = 0;
+  openPipeline('a', 'b', 'x', slots, { launch, signal: controller.signal, onLog: msg => logs.push(msg) });
+  children[0].stderr.write('should not log\n');
+  controller.abort();
+  children[0].emit('close', 1);
+  assert.equal(logs.length, 1);
+  assert.equal(slots.used, 0);
+});
+
+test('failed fresh attach does not cancel queued reservation in same guild', async t => {
+  const store = new SessionStore(':memory:');
+  const manager = new MusicManager(store);
+  t.after(() => manager.close());
+  const room = { id: 'v', guild: { id: 'g', members: { me: {} } }, isVoiceBased: () => true, permissionsFor: () => ({ has: () => true }) };
+  let calls = 0;
+  t.mock.method(GuildQueue.prototype, 'connect', async function(c) {
+    if (++calls === 1) {
+      this.destroy(true, { cancelJobs: false });
+      throw Error('connect timeout');
+    }
+    this.voiceChannelId = c.id;
+  });
+  const one = manager.reserve('g', 'v');
+  const two = manager.reserve('g', 'v');
+  await assert.rejects(manager.attach(one, room, null, () => true), /connect timeout/);
+  one.release();
+  assert.equal(two.signal.aborted, false);
+  const q = await manager.attach(two, room, null, () => true);
+  two.release();
+  assert.equal(q.voiceChannelId, 'v');
+});
+
+test('health monitor accepts query strings and closes keep-alive sockets on shutdown', async t => {
+  const originalPort = config.port;
+  t.after(() => { config.port = originalPort; });
+  const port = await new Promise((resolve, reject) => {
+    const probe = net.createServer();
+    probe.once('error', reject);
+    probe.listen(0, '127.0.0.1', () => {
+      const { port: p } = probe.address();
+      probe.close(() => resolve(p));
+    });
+  });
+  config.port = port;
+  const music = {
+    closing: false, failed: new Set(), queues: new Map(),
+    checkpoint() {}, async close() { this.closing = true; }
+  };
+  const client = { isReady: () => true, async destroy() {} };
+  const shutdown = monitor(client, music);
+  const agent = new http.Agent({ keepAlive: true });
+  t.after(() => agent.destroy());
+  let res;
+  for (let i = 0; i < 20; i++) {
+    try {
+      res = await new Promise((resolve, reject) => {
+        const req = http.get({ host: '127.0.0.1', port, path: '/health/live?_=1', agent }, resolve);
+        req.on('error', reject);
+      });
+      break;
+    } catch { await wait(25); }
+  }
+  assert.equal(res.statusCode, 200);
+  res.resume();
+  await shutdown(0);
+  assert.equal(music.closing, true);
+  assert.equal(process.exitCode ?? 0, 0);
 });

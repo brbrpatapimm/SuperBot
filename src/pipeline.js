@@ -1,9 +1,15 @@
 import { spawn } from 'node:child_process';
 import { Transform } from 'node:stream';
 
+function appendTail(prev, chunk) {
+  const next = prev + String(chunk);
+  return next.length > 2048 ? next.slice(-2048) : next;
+}
+
 export function openPipeline(source, decoder, url, slots, {
   signal, offset = 0, paused = () => false, fail = () => {},
-  launch = spawn, startup = 30000, stall = 20000, interval = 1000
+  launch = spawn, startup = 30000, stall = 20000, interval = 1000,
+  onLog = message => console.warn(message)
 } = {}) {
   signal?.throwIfAborted();
   const release = slots.take();
@@ -49,10 +55,16 @@ export function openPipeline(source, decoder, url, slots, {
     fail();
   }
 
-  function child(bin, args, stdin) {
-    const proc = launch(bin, args, { windowsHide: true, stdio: [stdin, 'pipe', 'ignore'] });
+  function child(bin, args, stdin, label) {
+    const proc = launch(bin, args, { windowsHide: true, stdio: [stdin, 'pipe', 'pipe'] });
+    let stderrTail = '';
     children.add(proc);
-    proc.on('error', failed);
+    proc.stderr?.on('data', chunk => { stderrTail = appendTail(stderrTail, chunk); });
+    proc.stderr?.on('error', () => {});
+    proc.on('error', err => {
+      if (!closed) onLog(`[${label}] spawn error: ${err?.code ?? err?.message ?? err}`);
+      failed();
+    });
     proc.stdout.on('error', failed);
     // Handle EPIPE if skip or stop closes the pipe early.
     proc.stdin?.on('error', failed);
@@ -60,7 +72,11 @@ export function openPipeline(source, decoder, url, slots, {
       children.delete(proc);
       if (!children.size) release();
       if (closed) return;
-      if (code !== 0 || (proc === output && !started)) return failed();
+      if (code !== 0 || (proc === output && !started)) {
+        const line = stderrTail.trim().split('\n').pop();
+        if (line) onLog(`[${label}] exit ${code}: ${line}`);
+        return failed();
+      }
       if (!children.size) {
         clearInterval(timer);
         stream.end();
@@ -71,9 +87,9 @@ export function openPipeline(source, decoder, url, slots, {
 
   try {
     stream.on('error', failed);
-    input = child(source, ['--ignore-config', '-f', 'bestaudio/best', '--no-playlist', '--no-warnings', '-o', '-', '--', url], 'ignore');
+    input = child(source, ['--ignore-config', '-f', 'bestaudio/best', '--no-playlist', '--no-warnings', '-o', '-', '--', url], 'ignore', 'yt-dlp');
     const seek = offset > 0 ? ['-ss', String(Math.floor(offset))] : [];
-    output = child(decoder, ['-loglevel', 'error', '-i', 'pipe:0', ...seek, '-vn', '-f', 's16le', '-ar', '48000', '-ac', '2', 'pipe:1'], 'pipe');
+    output = child(decoder, ['-loglevel', 'error', '-i', 'pipe:0', ...seek, '-vn', '-f', 's16le', '-ar', '48000', '-ac', '2', 'pipe:1'], 'pipe', 'ffmpeg');
     signal?.addEventListener('abort', cleanup, { once: true });
     input.stdout.pipe(output.stdin);
     output.stdout.pipe(stream, { end: false });

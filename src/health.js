@@ -10,8 +10,9 @@ export function monitor(client, music) {
   const checks = setInterval(probe, 60000);
   const checkpoint = setInterval(() => music.checkpoint(), 15000);
   const server = http.createServer((req, res) => {
-    const live = req.url === '/health/live';
-    if (!live && !['/', '/health', '/health/ready'].includes(req.url)) {
+    const pathname = new URL(req.url ?? '/', 'http://localhost').pathname;
+    const live = pathname === '/health/live';
+    if (!live && !['/', '/health', '/health/ready'].includes(pathname)) {
       res.writeHead(404).end();
       return;
     }
@@ -34,10 +35,13 @@ export function monitor(client, music) {
     if (music.closing) return;
     process.exitCode = code;
     const limit = setTimeout(() => process.exit(1), 15000);
-    limit.unref();
     clearInterval(checks);
     clearInterval(checkpoint);
-    if (server.listening) server.close();
+    if (server.listening) {
+      server.close();
+      server.closeIdleConnections?.();
+      server.closeAllConnections?.();
+    }
     try {
       await music.close();
       await client.destroy();
@@ -46,6 +50,8 @@ export function monitor(client, music) {
     } catch (err) {
       console.error('[shutdown]', err.name);
       process.exitCode = 1;
+    } finally {
+      clearTimeout(limit);
     }
   }
   return shutdown;

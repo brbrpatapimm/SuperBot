@@ -62,13 +62,13 @@ All variables are listed in `.env.example`:
 
 Run one instance per database. Queue changes are saved per server and progress is checkpointed every 15 seconds. After a restart the bot only rejoins a channel with a human listener and voice permissions. Paused sessions stay paused. Use `/resume` in the original channel to recover a waiting session, or `/stop` to delete it. Seeking through a pipe may take time for long tracks. Live streams return to the live edge.
 
-Use the SQLite backup API or stop the bot before copying its data directory. For PostgreSQL use `pg_dump` and test restores in a separate database.
+Members with **Manage Server** can run `/stop` on a disconnected saved session even from another channel. Use the SQLite backup API or stop the bot before copying its data directory. For PostgreSQL use `pg_dump` and test restores in a separate database.
 
 When `PORT` is enabled, `/health/live` reports process availability. `/health/ready` also checks Discord readiness, the latest FFmpeg and yt-dlp probes, and storage errors. Run `npm run register` once after upgrading to add the optional queue page argument.
 
 ## Deploy with Docker
 
-The `Dockerfile` builds on `node:24-bookworm-slim` with `ffmpeg`, `python3`, and the latest `yt-dlp` binary downloaded during image build. It includes the native voice dependencies and runs as non-root user `botuser`.
+The `Dockerfile` builds on `node:24-bookworm-slim` with system `ffmpeg`, `python3`, and the latest `yt-dlp` binary downloaded during image build. It skips optional npm packages (`ffmpeg-static`) since system `ffmpeg` is installed, keeps the voice dependencies from `dependencies`, and runs as non-root user `botuser`.
 
 ```sh
 docker build -t superbot .
