@@ -19,8 +19,12 @@ function resolveClientSpec(entry, defaultSourceArgs) {
   return { name: null, args: defaultSourceArgs };
 }
 
-function buildDecoderArgs(seek, outputFormat, volume) {
-  const base = ['-loglevel', 'error', '-probesize', '128k', '-analyzeduration', '0', '-i', 'pipe:0', ...seek, '-vn'];
+function buildDecoderArgs(seek, outputFormat, volume, inputTarget = 'pipe:0') {
+  const isDirect = inputTarget !== 'pipe:0';
+  const inputFlags = isDirect
+    ? ['-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '5', '-rw_timeout', '15000000', '-probesize', '64k', '-analyzeduration', '0', ...seek, '-i', inputTarget, '-vn']
+    : ['-probesize', '128k', '-analyzeduration', '0', '-i', 'pipe:0', ...seek, '-vn'];
+  const base = ['-loglevel', 'error', ...inputFlags];
   const clamped = Math.min(150, Math.max(1, Math.round(Number(volume) || 100)));
   if (outputFormat === 'ogg-opus') {
     const filter = clamped === 100
@@ -34,7 +38,7 @@ function buildDecoderArgs(seek, outputFormat, volume) {
       '-c:a', 'libopus',
       '-b:a', '96k',
       '-vbr', 'on',
-      '-compression_level', '5',
+      '-compression_level', '2',
       '-frame_duration', '20',
       '-application', 'audio',
       '-f', 'ogg',
@@ -70,7 +74,10 @@ export function openPipeline(source, decoder, url, slots, {
   retryDelayMs = 1000,
   volume = 100,
   outputFormat = 'ogg-opus',
-  highWaterMark = outputFormat === 'ogg-opus' ? 128 * 1024 : 256 * 1024,
+  highWaterMark = 256 * 1024,
+  directUrl = null,
+  prebufferBytes = 0,
+  prebufferMs = 350,
   onFirstChunk = null,
   onLog = message => console.warn(message)
 } = {}) {
@@ -82,6 +89,18 @@ export function openPipeline(source, decoder, url, slots, {
   let closed = false;
   let last = Date.now();
   let started = false;
+  let usingDirect = Boolean(directUrl);
+  let bufferedBytes = 0;
+  let readySettled = false;
+  let prebufferTimer;
+  let resolveReady;
+  const ready = new Promise(resolve => { resolveReady = resolve; });
+  const settleReady = () => {
+    if (readySettled) return;
+    readySettled = true;
+    clearTimeout(prebufferTimer);
+    resolveReady();
+  };
   const startupLimit = offset > 0 ? Math.min(180000, startup + offset * 100) : startup;
   let timer;
   let retryTimer;
@@ -93,15 +112,26 @@ export function openPipeline(source, decoder, url, slots, {
       if (!started) {
         started = true;
         onFirstChunk?.();
+        if (prebufferBytes > 0 && prebufferMs > 0) {
+          prebufferTimer = setTimeout(settleReady, prebufferMs);
+          prebufferTimer.unref?.();
+        }
       }
+      bufferedBytes += chunk.length;
+      if (bufferedBytes >= prebufferBytes) settleReady();
       last = Date.now();
       next(null, chunk);
+    },
+    flush(done) {
+      settleReady();
+      done();
     }
   });
 
   function cleanup() {
     if (closed) return;
     closed = true;
+    settleReady();
     clearInterval(timer);
     clearTimeout(retryTimer);
     signal?.removeEventListener('abort', cleanup);
@@ -181,8 +211,13 @@ export function openPipeline(source, decoder, url, slots, {
     return proc;
   }
 
-  function spawnOutput(seek) {
-    const proc = launch(decoder, buildDecoderArgs(seek, outputFormat, volume), { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+  function spawnOutput(seek, inputTarget = 'pipe:0') {
+    const isDirect = inputTarget !== 'pipe:0';
+    const proc = launch(
+      decoder,
+      buildDecoderArgs(seek, outputFormat, volume, inputTarget),
+      { windowsHide: true, stdio: [isDirect ? 'ignore' : 'pipe', 'pipe', 'pipe'] }
+    );
     let stderrTail = '';
     children.add(proc);
     proc.stderr?.on('data', chunk => { stderrTail = appendTail(stderrTail, chunk); });
@@ -196,8 +231,27 @@ export function openPipeline(source, decoder, url, slots, {
     proc.stdin?.on('error', failed);
     proc.once('close', code => {
       children.delete(proc);
+      if (closed) {
+        if (!children.size) release();
+        return;
+      }
+      if (isDirect && usingDirect && !started && code !== 0) {
+        usingDirect = false;
+        const line = stderrTail.trim().split('\n').pop();
+        onLog(`[ffmpeg] direct stream failed (${line || `exit ${code}`}), falling back to yt-dlp pipe`);
+        last = Date.now();
+        try {
+          input = spawnInput();
+          output = spawnOutput(seek, 'pipe:0');
+          input.stdout.pipe(output.stdin, { end: false });
+          output.stdout.pipe(stream, { end: false });
+        } catch (err) {
+          onLog(`[yt-dlp] fallback spawn error: ${err?.code ?? err?.message ?? err}`);
+          failed();
+        }
+        return;
+      }
       if (!children.size) release();
-      if (closed) return;
       if (code !== 0 || !started) {
         const line = stderrTail.trim().split('\n').pop();
         if (line) onLog(`[ffmpeg] exit ${code}: ${line}`);
@@ -213,18 +267,23 @@ export function openPipeline(source, decoder, url, slots, {
 
   try {
     stream.on('error', failed);
-    input = spawnInput();
     const seek = offset > 0 ? ['-ss', String(Math.floor(offset))] : [];
-    output = spawnOutput(seek);
+    if (usingDirect) {
+      output = spawnOutput(seek, directUrl);
+      output.stdout.pipe(stream, { end: false });
+    } else {
+      input = spawnInput();
+      output = spawnOutput(seek, 'pipe:0');
+      input.stdout.pipe(output.stdin, { end: false });
+      output.stdout.pipe(stream, { end: false });
+    }
     signal?.addEventListener('abort', cleanup, { once: true });
-    input.stdout.pipe(output.stdin, { end: false });
-    output.stdout.pipe(stream, { end: false });
     timer = setInterval(() => {
       if (paused()) last = Date.now();
       else if (Date.now() - last >= (started ? stall : startupLimit)) failed();
     }, interval);
     timer.unref();
-    return { stream, cleanup, outputFormat };
+    return { stream, cleanup, outputFormat, ready };
   } catch (err) {
     cleanup();
     throw err;

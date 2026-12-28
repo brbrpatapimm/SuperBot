@@ -360,7 +360,7 @@ test('pipeline skips default sourceArgs for client override and passes fast ffmp
   assert.ok(calls[1].args.includes('libopus'));
   assert.ok(calls[1].args.includes('ogg'));
   assert.equal(pipe.outputFormat, 'ogg-opus');
-  assert.equal(pipe.stream.readableHighWaterMark, 128 * 1024);
+  assert.equal(pipe.stream.readableHighWaterMark, 256 * 1024);
 
   children[0].stderr.write('HTTP Error 403: Forbidden\n');
   children[0].emit('close', 1);
@@ -411,6 +411,54 @@ test('pipeline applies logarithmic volume filter only when volume differs from 1
   });
   assert.equal(calls2[1].args.indexOf('-af'), -1);
   p2.cleanup();
+});
+
+test('pipeline streams directUrl without yt-dlp and falls back to pipe if ffmpeg fails before first byte', async () => {
+  const slots = new Slots(1);
+  const calls = [];
+  const children = [];
+  const logs = [];
+  const pipe = openPipeline('yt-dlp', 'ffmpeg', 'https://youtu.be/QLJSDPC9Wks', slots, {
+    launch: (bin, args) => {
+      const p = Object.assign(new EventEmitter(), {
+        stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
+        kill() { this.emit('close', null); }
+      });
+      calls.push({ bin, args });
+      children.push(p);
+      return p;
+    },
+    directUrl: 'https://rr1.googlevideo.com/videoplayback?id=test',
+    offset: 12,
+    prebufferBytes: 8,
+    prebufferMs: 500,
+    playerClients: [{ client: 'ios_producer', sourceArgs: [] }],
+    onLog: msg => logs.push(msg),
+  });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].bin, 'ffmpeg');
+  assert.ok(calls[0].args.includes('-reconnect'));
+  assert.ok(calls[0].args.indexOf('-ss') < calls[0].args.indexOf('-i'));
+
+  // Simulate direct stream rejecting before any audio bytes arrive.
+  children[0].stderr.write('HTTP error 403 Forbidden\n');
+  children[0].emit('close', 1);
+  assert.equal(calls.length, 3);
+  assert.equal(calls[1].bin, 'yt-dlp');
+  assert.equal(calls[2].bin, 'ffmpeg');
+  assert.ok(calls[2].args.includes('pipe:0'));
+  assert.match(logs[0], /falling back to yt-dlp pipe/);
+
+  let readyFired = false;
+  pipe.ready.then(() => { readyFired = true; });
+  children[2].stdout.write(Buffer.alloc(4));
+  await wait(10);
+  assert.equal(readyFired, false);
+  children[2].stdout.write(Buffer.alloc(4));
+  await wait(10);
+  assert.equal(readyFired, true);
+  pipe.cleanup();
+  assert.equal(slots.used, 0);
 });
 
 test('failed fresh attach does not cancel queued reservation in same guild', async t => {

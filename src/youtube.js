@@ -344,6 +344,39 @@ export async function resolveYouTube(input, requestedBy, maxTracks = config.maxQ
   return { label, tracks };
 }
 
+async function resolveDirectAudioUrl(ytDlpPath, videoUrl, signal) {
+  try {
+    const { stdout } = await execute(
+      ytDlpPath,
+      [
+        '--ignore-config',
+        '--force-ipv4',
+        '--socket-timeout', '15',
+        '--no-warnings',
+        '--no-playlist',
+        '--extractor-args', 'youtube:player_client=ios_producer',
+        '-f', 'bestaudio[ext=m4a]/bestaudio/best',
+        '-g',
+        '--', videoUrl,
+      ],
+      {
+        signal,
+        timeout: 15_000,
+        maxBuffer: 256 * 1024,
+        windowsHide: true,
+        killSignal: 'SIGKILL',
+      }
+    );
+    const lines = stdout.trim().split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+    if (lines.length !== 1) return null;
+    const parsed = new URL(lines[0]);
+    return parsed.protocol === 'https:' ? parsed.href : null;
+  } catch {
+    signal?.throwIfAborted();
+    return null;
+  }
+}
+
 export async function spawnAudioPipeline(videoUrl, options = {}) {
   if (!isYouTubeUrl(videoUrl)) throw Error('Invalid audio URL.');
   const [binary, ytDlp] = await Promise.all([resolveFfmpegPath(), resolveYtDlp()]);
@@ -352,10 +385,15 @@ export async function spawnAudioPipeline(videoUrl, options = {}) {
     await wait(50, undefined, { signal: options.signal });
   }
   options.signal?.throwIfAborted();
-  // Prefer ios_producer without JS/EJS runtime flags (avoids visionos 403s and Node CPU cost),
-  // falling back to default,-visionos (yt-dlp#18323) and web_embedded HLS with ytDlp.args.
+  // Resolve a direct HTTPS URL first so Python exits before FFmpeg streams audio;
+  // falls back to yt-dlp pipe with multi-client retry if extraction or direct fetch fails.
+  const directUrl = await resolveDirectAudioUrl(ytDlp.path, videoUrl, options.signal);
+  options.signal?.throwIfAborted();
   return openPipeline(ytDlp.path, binary, videoUrl, streams, {
     ...options,
+    directUrl,
+    prebufferBytes: 16 * 1024,
+    prebufferMs: 350,
     sourceArgs: ytDlp.args,
     playerClients: [{ client: 'ios_producer', sourceArgs: [] }, 'default,-visionos', 'web_embedded'],
   });
