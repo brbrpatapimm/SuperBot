@@ -5,14 +5,19 @@ import { chmod, mkdir, rename, rm, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
+import { setTimeout as wait } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { config } from './config.js';
 
 const execute = promisify(execFile);
 const RELEASES_URL = 'https://github.com/yt-dlp/yt-dlp/releases';
 const MAX_BINARY_BYTES = 80 * 1024 * 1024;
-const DOWNLOAD_TIMEOUT_MS = 60_000;
-const RETRY_COOLDOWN_MS = 5 * 60_000;
+const METADATA_TIMEOUT_MS = 30_000;
+const IDLE_TIMEOUT_MS = 30_000;
+const DOWNLOAD_TIMEOUT_MS = 180_000;
+const DOWNLOAD_ATTEMPTS = 2;
+const RETRY_COOLDOWN_MS = 30_000;
+const PROBE_TIMEOUT_MS = 15_000;
 
 let cached = null;
 let inFlight = null;
@@ -51,8 +56,22 @@ export function parseSha256Sum(text, asset) {
   return null;
 }
 
+async function hasPython3() {
+  if (process.platform !== 'linux') return false;
+  try {
+    await execute('python3', ['--version'], {
+      timeout: 3000,
+      windowsHide: true,
+      killSignal: 'SIGKILL',
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 async function probeBinary(binary) {
-  const opts = { timeout: 5000, windowsHide: true, killSignal: 'SIGKILL' };
+  const opts = { timeout: PROBE_TIMEOUT_MS, windowsHide: true, killSignal: 'SIGKILL' };
   await execute(binary, ['--version'], opts);
   let args = [];
   try {
@@ -69,7 +88,7 @@ async function probeBinary(binary) {
   return { path: binary, args };
 }
 
-async function fetchWithTimeout(url, init = {}, timeoutMs = DOWNLOAD_TIMEOUT_MS) {
+async function fetchWithTimeout(url, init = {}, timeoutMs = METADATA_TIMEOUT_MS) {
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
@@ -80,8 +99,8 @@ async function fetchWithTimeout(url, init = {}, timeoutMs = DOWNLOAD_TIMEOUT_MS)
 }
 
 async function resolveLatestTag() {
-  const res = await fetchWithTimeout(`${RELEASES_URL}/latest`, { redirect: 'manual' }, 15_000);
-  const location = res.headers.get('location') ?? '';
+  const res = await fetchWithTimeout(`${RELEASES_URL}/latest`, { redirect: 'manual' }, METADATA_TIMEOUT_MS);
+  const location = res.headers.get('location') ?? res.url ?? '';
   await res.body?.cancel().catch(() => {});
   const match = location.match(/\/releases\/tag\/([A-Za-z0-9._-]+)$/);
   if (!match) {
@@ -90,62 +109,146 @@ async function resolveLatestTag() {
   return match[1];
 }
 
-async function downloadYtDlp(dest, asset) {
-  const tag = await resolveLatestTag();
-  const base = `${RELEASES_URL}/download/${encodeURIComponent(tag)}`;
-
-  const sumsRes = await fetchWithTimeout(`${base}/SHA2-256SUMS`, {}, 15_000);
-  if (!sumsRes.ok) {
-    await sumsRes.body?.cancel().catch(() => {});
-    throw new Error(`Failed to fetch yt-dlp checksums (${sumsRes.status}).`);
-  }
-  const expectedHash = parseSha256Sum(await sumsRes.text(), asset);
-  if (!expectedHash) {
-    throw new Error(`Checksum entry missing for ${asset} in release ${tag}.`);
-  }
-
+async function downloadAsset(dest, asset, base, expectedHash) {
   await mkdir(path.dirname(dest), { recursive: true });
-  const tmp = `${dest}.${process.pid}.tmp`;
-  try {
-    const controller = new AbortController();
-    const timer = setTimeout(() => controller.abort(), DOWNLOAD_TIMEOUT_MS);
-    try {
-      const binRes = await fetch(`${base}/${asset}`, { signal: controller.signal });
-      if (!binRes.ok || !binRes.body) {
-        throw new Error(`Failed to download ${asset} (${binRes.status}).`);
-      }
-      const hash = createHash('sha256');
-      let size = 0;
-      const meter = new Transform({
-        transform(chunk, encoding, next) {
-          size += chunk.length;
-          if (size > MAX_BINARY_BYTES) {
-            next(new Error('Downloaded yt-dlp binary exceeded size limit.'));
-            return;
-          }
-          hash.update(chunk);
-          next(null, chunk);
-        },
-      });
-      await pipeline(Readable.fromWeb(binRes.body), meter, createWriteStream(tmp));
-      const actualHash = hash.digest('hex');
-      if (actualHash !== expectedHash) {
-        throw new Error(`SHA-256 mismatch for ${asset}.`);
-      }
-    } finally {
-      clearTimeout(timer);
-    }
+  const tmp = `${dest}.${process.pid}.${Date.now()}.tmp`;
+  let size = 0;
+  let abortReason = null;
+  const controller = new AbortController();
+  const abortWith = reason => {
+    if (!abortReason) abortReason = reason;
+    controller.abort();
+  };
+  const totalTimer = setTimeout(
+    () => abortWith(`total timeout after ${Math.round(DOWNLOAD_TIMEOUT_MS / 1000)}s`),
+    DOWNLOAD_TIMEOUT_MS
+  );
+  let idleTimer = setTimeout(
+    () => abortWith(`stalled for ${Math.round(IDLE_TIMEOUT_MS / 1000)}s`),
+    IDLE_TIMEOUT_MS
+  );
+  const resetIdle = () => {
+    clearTimeout(idleTimer);
+    idleTimer = setTimeout(
+      () => abortWith(`stalled for ${Math.round(IDLE_TIMEOUT_MS / 1000)}s`),
+      IDLE_TIMEOUT_MS
+    );
+  };
 
+  try {
+    const binRes = await fetch(`${base}/${asset}`, { signal: controller.signal });
+    if (!binRes.ok || !binRes.body) {
+      throw new Error(`Failed to download ${asset} (${binRes.status}).`);
+    }
+    resetIdle();
+    const hash = createHash('sha256');
+    const meter = new Transform({
+      transform(chunk, encoding, next) {
+        size += chunk.length;
+        if (size > MAX_BINARY_BYTES) {
+          next(new Error('Downloaded yt-dlp binary exceeded size limit.'));
+          return;
+        }
+        resetIdle();
+        hash.update(chunk);
+        next(null, chunk);
+      },
+    });
+    await pipeline(Readable.fromWeb(binRes.body), meter, createWriteStream(tmp));
+    const actualHash = hash.digest('hex');
+    if (actualHash !== expectedHash) {
+      throw new Error(`SHA-256 mismatch for ${asset}.`);
+    }
     if (process.platform !== 'win32') {
       await chmod(tmp, 0o755);
     }
     await rename(tmp, dest);
-    console.log(`[yt-dlp] downloaded ${asset} (${tag}) to ${dest}`);
-    return await probeBinary(dest);
+    return size;
   } catch (err) {
     await rm(tmp, { force: true }).catch(() => {});
+    if (abortReason) {
+      throw new Error(`${asset} download aborted: ${abortReason} (${size} bytes received).`);
+    }
     throw err;
+  } finally {
+    clearTimeout(totalTimer);
+    clearTimeout(idleTimer);
   }
+}
+
+async function downloadWithRetry(dest, asset, base, expectedHash) {
+  let lastErr;
+  for (let attempt = 1; attempt <= DOWNLOAD_ATTEMPTS; attempt++) {
+    try {
+      return await downloadAsset(dest, asset, base, expectedHash);
+    } catch (err) {
+      lastErr = err;
+      if (attempt < DOWNLOAD_ATTEMPTS) {
+        console.warn(`[yt-dlp] download attempt ${attempt} failed for ${asset}: ${err?.message ?? err}`);
+        await wait(1500);
+      }
+    }
+  }
+  throw lastErr;
+}
+
+async function downloadYtDlp(candidates) {
+  const startedAt = Date.now();
+  let tag;
+  try {
+    tag = await resolveLatestTag();
+  } catch (err) {
+    throw new Error(`tag lookup failed: ${err?.message ?? err}`);
+  }
+  const base = `${RELEASES_URL}/download/${encodeURIComponent(tag)}`;
+
+  let sumsText;
+  try {
+    const sumsRes = await fetchWithTimeout(`${base}/SHA2-256SUMS`, {}, METADATA_TIMEOUT_MS);
+    if (!sumsRes.ok) {
+      await sumsRes.body?.cancel().catch(() => {});
+      throw new Error(`HTTP ${sumsRes.status}`);
+    }
+    sumsText = await sumsRes.text();
+  } catch (err) {
+    throw new Error(`checksum fetch failed: ${err?.message ?? err}`);
+  }
+
+  let lastErr;
+  for (const asset of candidates) {
+    const expectedHash = parseSha256Sum(sumsText, asset);
+    if (!expectedHash) {
+      lastErr = new Error(`Checksum entry missing for ${asset} in release ${tag}.`);
+      continue;
+    }
+    const dest = getYtDlpCachePath(asset);
+    if (!dest) continue;
+    try {
+      const bytes = await downloadWithRetry(dest, asset, base, expectedHash);
+      const result = await probeBinary(dest);
+      const mb = (bytes / (1024 * 1024)).toFixed(1);
+      const elapsed = ((Date.now() - startedAt) / 1000).toFixed(1);
+      console.log(`[yt-dlp] downloaded ${asset} (${tag}, ${mb} MiB in ${elapsed}s) to ${dest}`);
+      return result;
+    } catch (err) {
+      lastErr = err;
+      await rm(dest, { force: true }).catch(() => {});
+      console.warn(`[yt-dlp] candidate ${asset} failed: ${err?.message ?? err}`);
+    }
+  }
+  throw lastErr ?? new Error('No compatible yt-dlp asset could be installed.');
+}
+
+async function getDownloadCandidates() {
+  const standalone = getYtDlpAsset();
+  const candidates = [];
+  if (await hasPython3()) {
+    candidates.push('yt-dlp');
+  }
+  if (standalone) {
+    candidates.push(standalone);
+  }
+  return candidates;
 }
 
 export function resetYtDlpCache({ clearCooldown = false } = {}) {
@@ -168,20 +271,23 @@ export async function resolveYtDlp({ autoDownload = true } = {}) {
     }
   }
 
-  const asset = getYtDlpAsset();
-  const dest = getYtDlpCachePath(asset);
-  if (!asset || !dest) {
+  const candidates = await getDownloadCandidates();
+  if (candidates.length === 0) {
     throw new Error(`yt-dlp was not found and no prebuilt binary matches ${process.platform}/${process.arch}.`);
   }
 
-  try {
-    const info = await stat(dest);
-    if (info.isFile() && info.size > 0) {
-      cached = await probeBinary(dest);
-      return cached;
+  for (const asset of candidates) {
+    const dest = getYtDlpCachePath(asset);
+    if (!dest) continue;
+    try {
+      const info = await stat(dest);
+      if (info.isFile() && info.size > 0) {
+        cached = await probeBinary(dest);
+        return cached;
+      }
+    } catch {
+      // Cache miss or unusable binary; try next candidate or download.
     }
-  } catch {
-    // Cache miss or unusable binary; fall through to download.
   }
 
   if (!autoDownload) {
@@ -193,7 +299,7 @@ export async function resolveYtDlp({ autoDownload = true } = {}) {
     throw new Error('yt-dlp auto-download is cooling down after a recent failure.');
   }
 
-  inFlight = downloadYtDlp(dest, asset)
+  inFlight = downloadYtDlp(candidates)
     .then(result => {
       cached = result;
       lastFailureAt = 0;

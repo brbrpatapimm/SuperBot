@@ -69,15 +69,27 @@ async function runYtDlpJson(args, signal) {
   signal?.throwIfAborted();
   const release = searches.take();
   try {
-    const ytDlp = await resolveYtDlp();
+    let ytDlp;
+    try {
+      ytDlp = await resolveYtDlp();
+    } catch (err) {
+      signal?.throwIfAborted();
+      const detail = err?.message || err?.code || 'unknown error';
+      console.warn('[yt-dlp] unavailable: ' + String(detail).slice(0, 300));
+      const unavailable = Error('yt-dlp is unavailable or still downloading. Try again in a moment.');
+      unavailable.code = 'YT_DLP_UNAVAILABLE';
+      throw unavailable;
+    }
     const { stdout } = await execute(ytDlp.path, ['--ignore-config', ...ytDlp.args, ...args], {
-      signal, timeout: 20_000, maxBuffer: 4 * 1024 * 1024, windowsHide: true, killSignal: 'SIGKILL'
+      signal, timeout: 35_000, maxBuffer: 4 * 1024 * 1024, windowsHide: true, killSignal: 'SIGKILL'
     });
     return JSON.parse(stdout);
   } catch (err) {
     signal?.throwIfAborted();
+    if (err.code === 'YT_DLP_UNAVAILABLE') throw err;
     if (err.code === 'ENOENT') resetYtDlpCache();
-    const detail = String(err.stderr ?? '').trim().split(/\r?\n/).filter(Boolean).pop() ?? err.code ?? err.message;
+    const stderrLine = String(err.stderr ?? '').trim().split(/\r?\n/).filter(Boolean).pop();
+    const detail = stderrLine || err.message || err.code;
     if (detail) console.warn('[yt-dlp] metadata error: ' + String(detail).slice(0, 300));
     if (err.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') throw Error('Track metadata exceeded the size limit.');
     if (err.killed) throw Error('The search timed out.');
@@ -86,14 +98,12 @@ async function runYtDlpJson(args, signal) {
 }
 
 export async function checkAudio() {
-  const opts = { timeout: 5000, windowsHide: true, killSignal: 'SIGKILL' };
+  const opts = { timeout: 15_000, windowsHide: true, killSignal: 'SIGKILL' };
   try {
     const [binary, ytDlp] = await Promise.all([resolveFfmpegPath(), resolveYtDlp()]);
     await Promise.all([execute(binary, ['-version'], opts), execute(ytDlp.path, ['--version'], opts)]);
     return true;
   } catch {
-    cachedFfmpegPath = null;
-    resetYtDlpCache();
     return false;
   }
 }
