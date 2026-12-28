@@ -72,21 +72,20 @@ async function hasPython3() {
 
 async function probeBinary(binary) {
   const opts = { timeout: PROBE_TIMEOUT_MS, windowsHide: true, killSignal: 'SIGKILL' };
-  await execute(binary, ['--version'], opts);
+  const [versionResult, helpResult] = await Promise.allSettled([
+    execute(binary, ['--version'], opts),
+    execute(binary, ['--help'], { ...opts, maxBuffer: 2 * 1024 * 1024 }),
+  ]);
+  if (versionResult.status === 'rejected') throw versionResult.reason;
   let args = [];
-  try {
-    const { stdout } = await execute(binary, ['--help'], {
-      ...opts,
-      maxBuffer: 2 * 1024 * 1024,
-    });
+  if (helpResult.status === 'fulfilled') {
+    const { stdout } = helpResult.value;
     if (stdout.includes('--js-runtimes')) {
       args = ['--js-runtimes', `node:${process.execPath}`];
     }
     if (stdout.includes('--remote-components')) {
       args.push('--remote-components', 'ejs:github');
     }
-  } catch {
-    // Keep empty extra args when help output cannot be inspected.
   }
   return { path: binary, args };
 }

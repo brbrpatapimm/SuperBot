@@ -59,6 +59,11 @@ export class GuildQueue {
       const attempt = this.attempt;
       if (!attempt || attempt.announced) return;
       attempt.announced = true;
+      if (attempt.startedAt) {
+        const elapsed = Date.now() - attempt.startedAt;
+        const firstAudio = attempt.firstAudioMs != null ? ` firstAudio=${attempt.firstAudioMs}ms` : '';
+        console.log(`[play] ${this.guildId} playing=${elapsed}ms${firstAudio}`);
+      }
       this.announce(this.current);
     });
   }
@@ -176,7 +181,7 @@ export class GuildQueue {
       this.scheduleIdleDisconnect('Queue finished');
       return;
     }
-    const attempt = { controller: new AbortController() };
+    const attempt = { controller: new AbortController(), startedAt: Date.now(), firstAudioMs: null };
     this.attempt = attempt;
     this.playTrack(this.current, attempt).catch(error => {
       if (this.attempt !== attempt) return;
@@ -212,6 +217,11 @@ export class GuildQueue {
     const { stream, cleanup } = await spawnAudioPipeline(track.url, {
       signal, offset: this.offset,
       paused: () => this.paused || this.player.state.status === AudioPlayerStatus.AutoPaused,
+      onFirstChunk: () => {
+        if (attempt.startedAt && attempt.firstAudioMs == null) {
+          attempt.firstAudioMs = Date.now() - attempt.startedAt;
+        }
+      },
       fail: () => { if (this.attempt === attempt) this.finish('error'); }
     });
     if (this.attempt !== attempt) {

@@ -329,6 +329,51 @@ test('pipeline retries next player client on HTTP 403 before audio starts', asyn
   assert.equal(abortSlots.used, 0);
 });
 
+test('pipeline skips default sourceArgs for client override and passes fast ffmpeg probe flags', async () => {
+  const slots = new Slots(1);
+  const calls = [];
+  const children = [];
+  const logs = [];
+  let firstChunks = 0;
+  const pipe = openPipeline('yt-dlp', 'ffmpeg', 'https://youtu.be/QLJSDPC9Wks', slots, {
+    launch: (bin, args) => {
+      const p = Object.assign(new EventEmitter(), {
+        stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
+        kill() { this.emit('close', null); }
+      });
+      calls.push({ bin, args });
+      children.push(p);
+      return p;
+    },
+    sourceArgs: ['--js-runtimes', 'node:test', '--remote-components', 'ejs:github'],
+    playerClients: [{ client: 'ios_producer', sourceArgs: [] }, 'default,-visionos'],
+    retryDelayMs: 5,
+    onFirstChunk: () => firstChunks++,
+    onLog: msg => logs.push(msg),
+  });
+  assert.ok(calls[0].args.includes('--no-progress'));
+  assert.ok(!calls[0].args.includes('--js-runtimes'));
+  assert.ok(calls[1].args.includes('-probesize'));
+  assert.ok(calls[1].args.includes('128k'));
+  assert.ok(calls[1].args.includes('-analyzeduration'));
+  assert.ok(calls[1].args.includes('0'));
+
+  children[0].stderr.write('HTTP Error 403: Forbidden\n');
+  children[0].emit('close', 1);
+  await wait(25);
+  assert.equal(calls.length, 3);
+  assert.ok(calls[2].args.includes('--js-runtimes'));
+  assert.ok(calls[2].args.includes('youtube:player_client=default,-visionos'));
+  assert.match(logs[0], /^\[yt-dlp\] retrying with default,-visionos after:/);
+
+  children[1].stdout.write(Buffer.alloc(4));
+  children[1].stdout.write(Buffer.alloc(4));
+  await wait(10);
+  assert.equal(firstChunks, 1);
+  pipe.cleanup();
+  assert.equal(slots.used, 0);
+});
+
 test('failed fresh attach does not cancel queued reservation in same guild', async t => {
   const store = new SessionStore(':memory:');
   const manager = new MusicManager(store);

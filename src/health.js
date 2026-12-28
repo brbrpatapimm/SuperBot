@@ -1,7 +1,7 @@
 import http from 'node:http';
 import { setTimeout as wait } from 'node:timers/promises';
 import { config } from './config.js';
-import { checkAudio, streams, searches } from './youtube.js';
+import { checkAudio, resolveFfmpegPath, streams, searches } from './youtube.js';
 import { resolveYtDlp } from './yt-dlp.js';
 
 export function monitor(client, music) {
@@ -14,6 +14,7 @@ export function monitor(client, music) {
     checks = setInterval(probe, 300_000);
   } else {
     void resolveYtDlp().catch(() => {});
+    void resolveFfmpegPath().catch(() => {});
   }
   const checkpoint = setInterval(() => music.checkpoint(), 15000);
   const server = http.createServer((req, res) => {

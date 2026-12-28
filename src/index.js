@@ -100,7 +100,6 @@ async function handlePlay(interaction) {
     if (!valid() || queue.destroyed) throw Error('The session changed.');
     const info = queue.enqueue(result.tracks);
     if (info.started) queue.playNext();
-    await music.writes.get(id);
     job.signal.throwIfAborted();
     const label = String(result.label).slice(0, 250);
     const note = music.failed.has(id) ? ' Session storage is pending.' : '';

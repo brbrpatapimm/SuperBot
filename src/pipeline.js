@@ -8,12 +8,24 @@ function appendTail(prev, chunk) {
   return next.length > 2048 ? next.slice(-2048) : next;
 }
 
-function buildSourceArgs(url, sourceArgs, client) {
-  const clientArgs = client ? ['--extractor-args', `youtube:player_client=${client}`] : [];
+function resolveClientSpec(entry, defaultSourceArgs) {
+  if (typeof entry === 'string') return { name: entry, args: defaultSourceArgs };
+  if (entry && typeof entry === 'object') {
+    return {
+      name: entry.client ?? null,
+      args: Array.isArray(entry.sourceArgs) ? entry.sourceArgs : defaultSourceArgs,
+    };
+  }
+  return { name: null, args: defaultSourceArgs };
+}
+
+function buildSourceArgs(url, sourceArgs, clientName) {
+  const clientArgs = clientName ? ['--extractor-args', `youtube:player_client=${clientName}`] : [];
   return [
     '--ignore-config',
     '--force-ipv4',
     '--socket-timeout', '20',
+    '--no-progress',
     ...sourceArgs,
     ...clientArgs,
     '-f', 'bestaudio/best',
@@ -30,6 +42,7 @@ export function openPipeline(source, decoder, url, slots, {
   sourceArgs = [],
   playerClients = [],
   retryDelayMs = 1000,
+  onFirstChunk = null,
   onLog = message => console.warn(message)
 } = {}) {
   signal?.throwIfAborted();
@@ -47,7 +60,10 @@ export function openPipeline(source, decoder, url, slots, {
   let output;
   const stream = new Transform({
     transform(chunk, encoding, next) {
-      started = true;
+      if (!started) {
+        started = true;
+        onFirstChunk?.();
+      }
       last = Date.now();
       next(null, chunk);
     }
@@ -81,8 +97,8 @@ export function openPipeline(source, decoder, url, slots, {
   }
 
   function spawnInput() {
-    const client = clients[clientIndex];
-    const proc = launch(source, buildSourceArgs(url, sourceArgs, client), { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    const clientSpec = resolveClientSpec(clients[clientIndex], sourceArgs);
+    const proc = launch(source, buildSourceArgs(url, clientSpec.args, clientSpec.name), { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
     let stderrTail = '';
     input = proc;
     children.add(proc);
@@ -104,9 +120,9 @@ export function openPipeline(source, decoder, url, slots, {
         const line = stderrTail.trim().split('\n').pop();
         if (!started && clientIndex + 1 < clients.length && RETRYABLE_YTDLP_ERROR.test(stderrTail)) {
           if (output) proc.stdout.unpipe(output.stdin);
-          const nextClient = clients[++clientIndex];
+          const nextClient = resolveClientSpec(clients[++clientIndex], sourceArgs);
           last = Date.now();
-          onLog(`[yt-dlp] retrying with ${nextClient} after: ${line || `exit ${code}`}`);
+          onLog(`[yt-dlp] retrying with ${nextClient.name ?? 'default'} after: ${line || `exit ${code}`}`);
           retryTimer = setTimeout(() => {
             retryTimer = null;
             if (closed) return;
@@ -136,7 +152,7 @@ export function openPipeline(source, decoder, url, slots, {
   }
 
   function spawnOutput(seek) {
-    const proc = launch(decoder, ['-loglevel', 'error', '-i', 'pipe:0', ...seek, '-vn', '-f', 's16le', '-ar', '48000', '-ac', '2', 'pipe:1'], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+    const proc = launch(decoder, ['-loglevel', 'error', '-probesize', '128k', '-analyzeduration', '0', '-i', 'pipe:0', ...seek, '-vn', '-f', 's16le', '-ar', '48000', '-ac', '2', 'pipe:1'], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
     let stderrTail = '';
     children.add(proc);
     proc.stderr?.on('data', chunk => { stderrTail = appendTail(stderrTail, chunk); });
