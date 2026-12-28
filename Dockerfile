@@ -21,6 +21,7 @@ RUN npm ci --omit=dev --include=optional
 RUN node --input-type=module -e "import '@discordjs/voice'" && yt-dlp --version && ffmpeg -version
 
 COPY src ./src
+COPY assets ./assets
 
 # Run as a non-root user
 RUN useradd -m -u 1001 botuser && mkdir -p /app/data && chown -R botuser:botuser /app

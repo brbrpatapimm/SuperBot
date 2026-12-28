@@ -51,6 +51,7 @@ export class GuildQueue {
     this.nowPlayingMessage = null;
     this.panelTimer = null;
     this.lastTrack = null;
+    this.advancedExpanded = false;
     this.player.on(AudioPlayerStatus.Idle, old => {
       if (old?.resource && old.resource === this.activeResource) this.finish('end');
     });
@@ -122,6 +123,7 @@ export class GuildQueue {
       state: state ?? this.panelState(),
       formatDuration,
       trackOverride: trackOverride ?? this.current ?? this.lastTrack,
+      includeBannerFile: false,
     });
     return Promise.resolve(msg.edit({ ...payload, allowedMentions: { parse: [] } })).catch(() => {
       if (this.nowPlayingMessage === msg) {
@@ -136,9 +138,15 @@ export class GuildQueue {
     const msg = this.nowPlayingMessage;
     const track = this.current ?? this.lastTrack;
     this.nowPlayingMessage = null;
+    this.advancedExpanded = false;
     this.clearPanelTimer();
     if (!msg || typeof msg.edit !== 'function' || !track) return;
-    const payload = buildNowPlayingPayload(this, { state, formatDuration, trackOverride: track });
+    const payload = buildNowPlayingPayload(this, {
+      state,
+      formatDuration,
+      trackOverride: track,
+      includeBannerFile: false,
+    });
     void Promise.resolve(msg.edit({ ...payload, allowedMentions: { parse: [] } })).catch(() => {});
   }
 
@@ -371,10 +379,12 @@ export class GuildQueue {
       if (!track) return;
       this.lastTrack = track;
       this.retirePanel('ended');
+      this.advancedExpanded = false;
       const payload = buildNowPlayingPayload(this, {
         state: this.paused ? 'paused' : 'playing',
         formatDuration,
         trackOverride: track,
+        includeBannerFile: true,
       });
       const sent = this.safeSend(payload);
       if (sent?.then) {
@@ -385,6 +395,7 @@ export class GuildQueue {
               state: this.destroyed ? 'stopped' : 'ended',
               formatDuration,
               trackOverride: track,
+              includeBannerFile: false,
             });
             void Promise.resolve(msg.edit({ ...retired, allowedMentions: { parse: [] } })).catch(() => {});
             return;

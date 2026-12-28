@@ -118,6 +118,15 @@ async function handlePlay(interaction) {
     const queue = attachOutcome.value;
     job.signal.throwIfAborted();
     if (!valid() || queue.destroyed) throw Error('The session changed.');
+    const avatarUrl =
+      typeof interaction.user.displayAvatarURL === "function"
+        ? interaction.user.displayAvatarURL({ extension: "png", size: 256 })
+        : null;
+    if (avatarUrl) {
+      for (const track of result.tracks) {
+        if (track && !track.requestedByAvatar) track.requestedByAvatar = avatarUrl;
+      }
+    }
     const info = queue.enqueue(result.tracks);
     if (info.started) queue.playNext();
     job.signal.throwIfAborted();

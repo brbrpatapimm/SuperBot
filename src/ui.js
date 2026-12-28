@@ -1,18 +1,34 @@
+import { existsSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 import {
   ActionRowBuilder,
+  AttachmentBuilder,
   ButtonBuilder,
   ButtonStyle,
+  ContainerBuilder,
   EmbedBuilder,
+  MediaGalleryBuilder,
+  MediaGalleryItemBuilder,
+  MessageFlags,
   ModalBuilder,
+  SectionBuilder,
+  SeparatorBuilder,
+  SeparatorSpacingSize,
   StringSelectMenuBuilder,
+  TextDisplayBuilder,
   TextInputBuilder,
   TextInputStyle,
+  ThumbnailBuilder,
 } from "discord.js";
+import { config } from "./config.js";
 
 const COLOR_PLAYING_SPOTIFY = 0x1db954;
-const COLOR_PLAYING_YOUTUBE = 0xef4444;
+const COLOR_PLAYING_YOUTUBE = 0xff1728;
 const COLOR_DEFAULT = 0x5865f2;
 const COLOR_NEUTRAL = 0x2b2d31;
+
+const BANNER_FILENAME = "banner.gif";
+const LOCAL_BANNER_PATH = fileURLToPath(new URL("../assets/banner.gif", import.meta.url));
 
 const LOOP_LABELS = {
   off: "Off",
@@ -107,17 +123,54 @@ function formatTime(sec) {
   return `${minutes}:${String(seconds).padStart(2, "0")}`;
 }
 
-export function buildNowPlayingPayload(queue, { state = "playing", formatDuration, trackOverride } = {}) {
+function safeHttpsUrl(raw) {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  try {
+    const parsed = new URL(trimmed);
+    return parsed.protocol === "https:" ? parsed.href : null;
+  } catch {
+    return null;
+  }
+}
+
+function resolveBannerSource({ bannerUrl, includeBannerFile = true } = {}) {
+  const remoteUrl = safeHttpsUrl(bannerUrl ?? config.nowPlayingBannerUrl);
+  if (remoteUrl) return { url: remoteUrl, file: null };
+  if (existsSync(LOCAL_BANNER_PATH)) {
+    return {
+      url: `attachment://${BANNER_FILENAME}`,
+      file: includeBannerFile ? new AttachmentBuilder(LOCAL_BANNER_PATH, { name: BANNER_FILENAME }) : null,
+    };
+  }
+  return null;
+}
+
+export function buildNowPlayingPayload(
+  queue,
+  {
+    state = "playing",
+    formatDuration,
+    trackOverride,
+    includeBannerFile = true,
+    bannerUrl,
+    expanded: expandedOverride,
+  } = {}
+) {
   const track = trackOverride ?? queue?.current;
   const active = state !== "stopped" && state !== "ended";
   const fmt = formatDuration ?? formatTime;
 
   if (!track) {
-    const embed = new EmbedBuilder()
-      .setColor(COLOR_NEUTRAL)
-      .setTitle(state === "stopped" ? "Playback stopped" : "Nothing playing")
-      .setDescription("Use `/play <query or URL>` to start a track.");
-    return { embeds: [embed], components: [] };
+    const emptyContainer = new ContainerBuilder()
+      .setAccentColor(COLOR_NEUTRAL)
+      .addTextDisplayComponents(
+        new TextDisplayBuilder().setContent(
+          `### ${state === "stopped" ? "Playback stopped" : "Nothing playing"}\nUse \`/play <query or URL>\` to start a track.`
+        )
+      );
+    return { components: [emptyContainer], flags: MessageFlags.IsComponentsV2 };
   }
 
   const posSec = active ? Math.max(0, Number(queue?.position) || 0) : 0;
@@ -128,41 +181,74 @@ export function buildNowPlayingPayload(queue, { state = "playing", formatDuratio
       : `${buildProgressBar(0, 0)}  \`${fmt(0)}\``;
 
   const upNextTrack = queue?.tracks?.[0];
+  const queuedCount = queue?.tracks?.length ?? 0;
+  const vol = queue?.volume ?? 50;
+  const loopMode = queue?.loopMode ?? "off";
+  const paused = state === "paused" || Boolean(queue?.paused);
+  const expanded = active && Boolean(expandedOverride ?? queue?.advancedExpanded);
+
   const upNext = active
     ? upNextTrack
-      ? `Up next: ${clipText(upNextTrack.title, 48)}`
+      ? `Up next: ${clipText(upNextTrack.title, 44)}`
       : "Queue empty"
     : state === "stopped"
       ? "Session cleared"
       : "Finished playing";
 
-  const metaParts = [`Vol ${queue?.volume ?? 50}%`, upNext];
-  const descLines = [
+  const requesterName = clipText(track.requestedBy || "-", 48);
+  const titleText = clipText(track.title || "Untitled track", 180);
+  const trackUrl = safeHttpsUrl(track.displayUrl);
+  const titleLine = trackUrl ? `### [${titleText}](${trackUrl})` : `### ${titleText}`;
+  const headerLines = [
+    `-# ${statusHeader(state, track, loopMode)}`,
+    titleLine,
     track.artist ? `**${clipText(track.artist, 100)}**` : null,
-    "",
-    progressLine,
-    metaParts.join(" · "),
-  ].filter((line) => line !== null);
+  ].filter(Boolean);
 
-  const embed = new EmbedBuilder()
-    .setColor(accentColor(track, state))
-    .setAuthor({ name: statusHeader(state, track, queue?.loopMode) })
-    .setTitle(clipText(track.title || "Untitled track", 256))
-    .setDescription(clipText(descLines.join("\n"), 4096))
-    .setFooter({
-      text: clipText(
-        `Requested by ${track.requestedBy || "-"}${active && queue?.tracks?.length ? ` · ${queue.tracks.length} queued` : ""}`,
-        2048
-      ),
-    });
+  const avatarUrl = safeHttpsUrl(track.requestedByAvatar) ?? safeHttpsUrl(track.thumbnail);
 
-  if (track.displayUrl) embed.setURL(track.displayUrl);
-  if (track.thumbnail) embed.setThumbnail(track.thumbnail);
+  const container = new ContainerBuilder().setAccentColor(accentColor(track, state));
 
-  const paused = state === "paused" || Boolean(queue?.paused);
-  const loopMode = queue?.loopMode ?? "off";
-  const queuedCount = queue?.tracks?.length ?? 0;
-  const vol = queue?.volume ?? 50;
+  const banner = resolveBannerSource({ bannerUrl, includeBannerFile });
+  if (banner) {
+    container.addMediaGalleryComponents(
+      new MediaGalleryBuilder().addItems(
+        new MediaGalleryItemBuilder()
+          .setURL(banner.url)
+          .setDescription("SuperBot Now Playing")
+      )
+    );
+  }
+
+  if (avatarUrl) {
+    container.addSectionComponents(
+      new SectionBuilder()
+        .addTextDisplayComponents(new TextDisplayBuilder().setContent(headerLines.join("\n")))
+        .setThumbnailAccessory(
+          new ThumbnailBuilder()
+            .setURL(avatarUrl)
+            .setDescription(`Requested by ${requesterName}`)
+        )
+    );
+  } else {
+    container.addTextDisplayComponents(
+      new TextDisplayBuilder().setContent(headerLines.join("\n"))
+    );
+  }
+
+  const metaParts = [
+    upNext,
+    `Vol ${vol}%`,
+    `Req: ${requesterName}${active && queuedCount ? ` · ${queuedCount} queued` : ""}`,
+  ];
+
+  container.addTextDisplayComponents(
+    new TextDisplayBuilder().setContent(`${progressLine}\n-# ${metaParts.join(" · ")}`)
+  );
+
+  container.addSeparatorComponents(
+    new SeparatorBuilder().setDivider(true).setSpacing(SeparatorSpacingSize.Small)
+  );
 
   const transportRow = new ActionRowBuilder().addComponents(
     new ButtonBuilder()
@@ -176,51 +262,84 @@ export function buildNowPlayingPayload(queue, { state = "playing", formatDuratio
       .setStyle(ButtonStyle.Secondary)
       .setDisabled(!active),
     new ButtonBuilder()
-      .setCustomId("sb:loop")
-      .setLabel(`Loop: ${LOOP_LABELS[loopMode] ?? "Off"}`)
-      .setStyle(loopMode === "off" ? ButtonStyle.Secondary : ButtonStyle.Primary)
-      .setDisabled(!active),
-    new ButtonBuilder()
-      .setCustomId("sb:shuffle")
-      .setLabel("Shuffle")
-      .setStyle(ButtonStyle.Secondary)
-      .setDisabled(!active || queuedCount < 2),
-    new ButtonBuilder()
-      .setCustomId("sb:stop")
-      .setLabel("Stop")
-      .setStyle(ButtonStyle.Danger)
-      .setDisabled(!active)
-  );
-
-  const utilityRow = new ActionRowBuilder().addComponents(
-    new ButtonBuilder()
-      .setCustomId("sb:vol_down")
-      .setLabel("Vol -15")
-      .setStyle(ButtonStyle.Secondary)
-      .setDisabled(!active || vol <= 1),
-    new ButtonBuilder()
-      .setCustomId("sb:vol_up")
-      .setLabel("Vol +15")
-      .setStyle(ButtonStyle.Secondary)
-      .setDisabled(!active || vol >= 150),
-    new ButtonBuilder()
-      .setCustomId("sb:vol_set")
-      .setLabel("Set Vol")
-      .setStyle(ButtonStyle.Secondary)
-      .setDisabled(!active),
-    new ButtonBuilder()
       .setCustomId("sb:queue")
       .setLabel(queuedCount > 0 ? `Queue (${queuedCount})` : "Queue")
       .setStyle(ButtonStyle.Secondary)
       .setDisabled(!active),
     new ButtonBuilder()
-      .setCustomId("sb:refresh")
-      .setLabel("Refresh")
-      .setStyle(ButtonStyle.Secondary)
+      .setCustomId("sb:stop")
+      .setLabel("Stop")
+      .setStyle(ButtonStyle.Danger)
+      .setDisabled(!active),
+    new ButtonBuilder()
+      .setCustomId("sb:adv_toggle")
+      .setLabel(expanded ? "Advanced ▴" : "Advanced ▾")
+      .setStyle(expanded ? ButtonStyle.Primary : ButtonStyle.Secondary)
       .setDisabled(!active)
   );
 
-  return { embeds: [embed], components: [transportRow, utilityRow] };
+  container.addActionRowComponents(transportRow);
+
+  if (expanded) {
+    container.addSeparatorComponents(
+      new SeparatorBuilder().setDivider(false).setSpacing(SeparatorSpacingSize.Small)
+    );
+    container.addTextDisplayComponents(
+      new TextDisplayBuilder().setContent(
+        `-# Advanced Settings · Vol ${vol}% · Loop: ${LOOP_LABELS[loopMode] ?? "Off"}`
+      )
+    );
+
+    const advancedRow = new ActionRowBuilder().addComponents(
+      new ButtonBuilder()
+        .setCustomId("sb:vol_down")
+        .setLabel("Vol -15")
+        .setStyle(ButtonStyle.Secondary)
+        .setDisabled(vol <= 1),
+      new ButtonBuilder()
+        .setCustomId("sb:vol_up")
+        .setLabel("Vol +15")
+        .setStyle(ButtonStyle.Secondary)
+        .setDisabled(vol >= 150),
+      new ButtonBuilder()
+        .setCustomId("sb:vol_set")
+        .setLabel("Set Vol")
+        .setStyle(ButtonStyle.Secondary),
+      new ButtonBuilder()
+        .setCustomId("sb:loop")
+        .setLabel(`Loop: ${LOOP_LABELS[loopMode] ?? "Off"}`)
+        .setStyle(loopMode === "off" ? ButtonStyle.Secondary : ButtonStyle.Primary),
+      new ButtonBuilder()
+        .setCustomId("sb:shuffle")
+        .setLabel("Shuffle")
+        .setStyle(ButtonStyle.Secondary)
+        .setDisabled(queuedCount < 2)
+    );
+
+    const utilityButtons = [
+      new ButtonBuilder()
+        .setCustomId("sb:refresh")
+        .setLabel("Refresh")
+        .setStyle(ButtonStyle.Secondary),
+    ];
+    if (trackUrl) {
+      utilityButtons.push(
+        new ButtonBuilder()
+          .setStyle(ButtonStyle.Link)
+          .setLabel(`Open ${sourceLabel(track)}`)
+          .setURL(trackUrl)
+      );
+    }
+
+    container.addActionRowComponents(
+      advancedRow,
+      new ActionRowBuilder().addComponents(utilityButtons)
+    );
+  }
+
+  const payload = { components: [container], flags: MessageFlags.IsComponentsV2 };
+  if (banner?.file) payload.files = [banner.file];
+  return payload;
 }
 
 export function buildQueueComponents(queue, page, { saved = false } = {}) {

@@ -21,6 +21,7 @@ export const config = {
   queueDb: process.env.QUEUE_DB?.trim() || 'data/superbot.sqlite',
   maxSearches: parsePositiveInt(process.env.MAX_SEARCHES, 3, 1, 32),
   maxStreams: parsePositiveInt(process.env.MAX_STREAMS, 4, 1, 64),
+  nowPlayingBannerUrl: (process.env.NOWPLAYING_BANNER_URL ?? "").trim(),
 };
 
 export function hasSpotifyCredentials() {

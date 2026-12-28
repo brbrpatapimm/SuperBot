@@ -50,6 +50,7 @@ function buildRetiredPayload(queue, state) {
     state,
     formatDuration,
     trackOverride: queue?.current ?? queue?.lastTrack,
+    includeBannerFile: false,
   });
 }
 
@@ -177,7 +178,23 @@ export async function handleComponentInteraction(interaction, music) {
 
     if (action === "refresh") {
       await interaction.update(
-        buildNowPlayingPayload(queue, { state: queue.panelState(), formatDuration })
+        buildNowPlayingPayload(queue, {
+          state: queue.panelState(),
+          formatDuration,
+          includeBannerFile: false,
+        })
+      );
+      return true;
+    }
+
+    if (action === "adv_toggle") {
+      queue.advancedExpanded = !queue.advancedExpanded;
+      await interaction.update(
+        buildNowPlayingPayload(queue, {
+          state: queue.panelState(),
+          formatDuration,
+          includeBannerFile: false,
+        })
       );
       return true;
     }
@@ -201,7 +218,11 @@ export async function handleComponentInteraction(interaction, music) {
           return true;
         }
         await interaction.update(
-          buildNowPlayingPayload(queue, { state: queue.panelState(), formatDuration })
+          buildNowPlayingPayload(queue, {
+            state: queue.panelState(),
+            formatDuration,
+            includeBannerFile: false,
+          })
         );
         return true;
       }
@@ -219,7 +240,11 @@ export async function handleComponentInteraction(interaction, music) {
       case "loop": {
         queue.setLoopMode(nextLoopMode(queue.loopMode));
         await interaction.update(
-          buildNowPlayingPayload(queue, { state: queue.panelState(), formatDuration })
+          buildNowPlayingPayload(queue, {
+            state: queue.panelState(),
+            formatDuration,
+            includeBannerFile: false,
+          })
         );
         return true;
       }
@@ -231,7 +256,11 @@ export async function handleComponentInteraction(interaction, music) {
         }
         queue.shuffle();
         await interaction.update(
-          buildNowPlayingPayload(queue, { state: queue.panelState(), formatDuration })
+          buildNowPlayingPayload(queue, {
+            state: queue.panelState(),
+            formatDuration,
+            includeBannerFile: false,
+          })
         );
         return true;
       }
@@ -241,7 +270,11 @@ export async function handleComponentInteraction(interaction, music) {
         const delta = action === "vol_up" ? 15 : -15;
         const applied = queue.setVolume(queue.volume + delta);
         await interaction.update(
-          buildNowPlayingPayload(queue, { state: queue.panelState(), formatDuration })
+          buildNowPlayingPayload(queue, {
+            state: queue.panelState(),
+            formatDuration,
+            includeBannerFile: false,
+          })
         );
         if (queue.activeResource && !queue.activeResource.volume) {
           await replyEphemeral(interaction, `Volume set to **${applied}%** (applies on the next track).`);
@@ -261,10 +294,12 @@ export async function handleComponentInteraction(interaction, music) {
           await replyEphemeral(interaction, "Join the voice channel for this session first.");
           return true;
         }
+        queue.advancedExpanded = false;
         const stoppedPayload = buildNowPlayingPayload(queue, {
           state: "stopped",
           formatDuration,
           trackOverride: queue.current,
+          includeBannerFile: false,
         });
         queue.nowPlayingMessage = null;
         queue.clearPanelTimer();
