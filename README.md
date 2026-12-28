@@ -68,7 +68,7 @@ When `PORT` is enabled, `/health/live` reports process availability. `/health/re
 
 ## Deploy with Docker
 
-The `Dockerfile` builds on `node:24-bookworm-slim` with system `ffmpeg`, `python3`, and the latest `yt-dlp` binary downloaded during image build. It skips optional npm packages (`ffmpeg-static`) since system `ffmpeg` is installed, keeps the voice dependencies from `dependencies`, and runs as non-root user `botuser`.
+The `Dockerfile` builds on `node:24-bookworm-slim` with system `ffmpeg`, `python3`, and the latest `yt-dlp` binary downloaded during image build. It includes optional npm packages so `@snazzah/davey` native voice bindings are installed, and runs as non-root user `botuser`.
 
 ```sh
 docker build -t superbot .
