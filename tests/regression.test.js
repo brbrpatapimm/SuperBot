@@ -263,6 +263,72 @@ test('pipeline logs last stderr line on unexpected exit and stays silent on abor
   assert.equal(slots.used, 0);
 });
 
+test('pipeline retries next player client on HTTP 403 before audio starts', async () => {
+  const slots = new Slots(1);
+  const logs = [];
+  const calls = [];
+  const children = [];
+  const launch = (bin, args) => {
+    const p = Object.assign(new EventEmitter(), {
+      stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
+      kill() { this.emit('close', null); }
+    });
+    calls.push({ bin, args });
+    children.push(p);
+    return p;
+  };
+  let failed = 0;
+  const pipe = openPipeline('yt-dlp', 'ffmpeg', 'https://youtu.be/QLJSDPC9Wks', slots, {
+    launch,
+    playerClients: ['ios_producer', 'default,-visionos'],
+    retryDelayMs: 5,
+    fail: () => failed++,
+    onLog: msg => logs.push(msg),
+  });
+  children[0].stderr.write('ERROR: unable to download video data: HTTP Error 403: Forbidden\n');
+  children[0].emit('close', 1);
+  await wait(25);
+  assert.equal(failed, 0);
+  assert.equal(children.length, 3);
+  assert.ok(calls[0].args.includes('youtube:player_client=ios_producer'));
+  assert.ok(calls[2].args.includes('youtube:player_client=default,-visionos'));
+  assert.match(logs[0], /^\[yt-dlp\] retrying with default,-visionos after:/);
+
+  children[1].stdout.write(Buffer.alloc(4));
+  children[2].emit('close', 0);
+  await wait(10);
+  children[1].emit('close', 0);
+  assert.equal(failed, 0);
+  assert.equal(slots.used, 0);
+  pipe.cleanup();
+
+  const abortSlots = new Slots(1);
+  const abortCalls = [];
+  const abortChildren = [];
+  const abortController = new AbortController();
+  openPipeline('yt-dlp', 'ffmpeg', 'https://youtu.be/QLJSDPC9Wks', abortSlots, {
+    launch: (bin, args) => {
+      const p = Object.assign(new EventEmitter(), {
+        stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
+        kill() { this.emit('close', null); }
+      });
+      abortCalls.push({ bin, args });
+      abortChildren.push(p);
+      return p;
+    },
+    playerClients: ['ios_producer', 'default,-visionos'],
+    retryDelayMs: 40,
+    signal: abortController.signal,
+    onLog: () => {},
+  });
+  abortChildren[0].stderr.write('HTTP Error 403: Forbidden\n');
+  abortChildren[0].emit('close', 1);
+  abortController.abort();
+  await wait(60);
+  assert.equal(abortCalls.length, 2);
+  assert.equal(abortSlots.used, 0);
+});
+
 test('failed fresh attach does not cancel queued reservation in same guild', async t => {
   const store = new SessionStore(':memory:');
   const manager = new MusicManager(store);

@@ -249,5 +249,11 @@ export async function spawnAudioPipeline(videoUrl, options = {}) {
     await wait(50, undefined, { signal: options.signal });
   }
   options.signal?.throwIfAborted();
-  return openPipeline(ytDlp.path, binary, videoUrl, streams, { ...options, sourceArgs: ytDlp.args });
+  // Prefer ios_producer (avoids visionos 403s and skips Node EJS CPU cost),
+  // falling back to default,-visionos (yt-dlp#18323) and web_embedded HLS.
+  return openPipeline(ytDlp.path, binary, videoUrl, streams, {
+    ...options,
+    sourceArgs: ytDlp.args,
+    playerClients: ['ios_producer', 'default,-visionos', 'web_embedded'],
+  });
 }

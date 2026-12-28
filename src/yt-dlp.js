@@ -82,6 +82,9 @@ async function probeBinary(binary) {
     if (stdout.includes('--js-runtimes')) {
       args = ['--js-runtimes', `node:${process.execPath}`];
     }
+    if (stdout.includes('--remote-components')) {
+      args.push('--remote-components', 'ejs:github');
+    }
   } catch {
     // Keep empty extra args when help output cannot be inspected.
   }

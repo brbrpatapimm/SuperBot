@@ -1,25 +1,48 @@
 import { spawn } from 'node:child_process';
 import { Transform } from 'node:stream';
 
+const RETRYABLE_YTDLP_ERROR = /HTTP Error 403|No video formats found|Requested format is not available/i;
+
 function appendTail(prev, chunk) {
   const next = prev + String(chunk);
   return next.length > 2048 ? next.slice(-2048) : next;
+}
+
+function buildSourceArgs(url, sourceArgs, client) {
+  const clientArgs = client ? ['--extractor-args', `youtube:player_client=${client}`] : [];
+  return [
+    '--ignore-config',
+    '--force-ipv4',
+    '--socket-timeout', '20',
+    ...sourceArgs,
+    ...clientArgs,
+    '-f', 'bestaudio/best',
+    '--no-playlist',
+    '--no-warnings',
+    '-o', '-',
+    '--', url
+  ];
 }
 
 export function openPipeline(source, decoder, url, slots, {
   signal, offset = 0, paused = () => false, fail = () => {},
   launch = spawn, startup = 60000, stall = 20000, interval = 1000,
   sourceArgs = [],
+  playerClients = [],
+  retryDelayMs = 1000,
   onLog = message => console.warn(message)
 } = {}) {
   signal?.throwIfAborted();
   const release = slots.take();
   const children = new Set();
+  const clients = playerClients.length > 0 ? playerClients : [null];
+  let clientIndex = 0;
   let closed = false;
   let last = Date.now();
   let started = false;
   const startupLimit = offset > 0 ? Math.min(180000, startup + offset * 100) : startup;
   let timer;
+  let retryTimer;
   let input;
   let output;
   const stream = new Transform({
@@ -34,6 +57,7 @@ export function openPipeline(source, decoder, url, slots, {
     if (closed) return;
     closed = true;
     clearInterval(timer);
+    clearTimeout(retryTimer);
     signal?.removeEventListener('abort', cleanup);
     input?.stdout?.unpipe();
     output?.stdin?.destroy();
@@ -56,14 +80,69 @@ export function openPipeline(source, decoder, url, slots, {
     fail();
   }
 
-  function child(bin, args, stdin, label) {
-    const proc = launch(bin, args, { windowsHide: true, stdio: [stdin, 'pipe', 'pipe'] });
+  function spawnInput() {
+    const client = clients[clientIndex];
+    const proc = launch(source, buildSourceArgs(url, sourceArgs, client), { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
+    let stderrTail = '';
+    input = proc;
+    children.add(proc);
+    proc.stderr?.on('data', chunk => { stderrTail = appendTail(stderrTail, chunk); });
+    proc.stderr?.on('error', () => {});
+    proc.on('error', err => {
+      if (!closed) onLog(`[yt-dlp] spawn error: ${err?.code ?? err?.message ?? err}`);
+      failed();
+    });
+    proc.stdout.on('error', failed);
+    if (output) proc.stdout.pipe(output.stdin, { end: false });
+    proc.once('close', code => {
+      children.delete(proc);
+      if (closed) {
+        if (!children.size) release();
+        return;
+      }
+      if (code !== 0) {
+        const line = stderrTail.trim().split('\n').pop();
+        if (!started && clientIndex + 1 < clients.length && RETRYABLE_YTDLP_ERROR.test(stderrTail)) {
+          if (output) proc.stdout.unpipe(output.stdin);
+          const nextClient = clients[++clientIndex];
+          last = Date.now();
+          onLog(`[yt-dlp] retrying with ${nextClient} after: ${line || `exit ${code}`}`);
+          retryTimer = setTimeout(() => {
+            retryTimer = null;
+            if (closed) return;
+            last = Date.now();
+            try {
+              spawnInput();
+            } catch (err) {
+              onLog(`[yt-dlp] retry spawn error: ${err?.code ?? err?.message ?? err}`);
+              failed();
+            }
+          }, retryDelayMs);
+          retryTimer.unref?.();
+          return;
+        }
+        if (!children.size) release();
+        if (line) onLog(`[yt-dlp] exit ${code}: ${line}`);
+        return failed();
+      }
+      if (output && !output.stdin?.destroyed) output.stdin.end();
+      if (!children.size) {
+        release();
+        clearInterval(timer);
+        stream.end();
+      }
+    });
+    return proc;
+  }
+
+  function spawnOutput(seek) {
+    const proc = launch(decoder, ['-loglevel', 'error', '-i', 'pipe:0', ...seek, '-vn', '-f', 's16le', '-ar', '48000', '-ac', '2', 'pipe:1'], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
     let stderrTail = '';
     children.add(proc);
     proc.stderr?.on('data', chunk => { stderrTail = appendTail(stderrTail, chunk); });
     proc.stderr?.on('error', () => {});
     proc.on('error', err => {
-      if (!closed) onLog(`[${label}] spawn error: ${err?.code ?? err?.message ?? err}`);
+      if (!closed) onLog(`[ffmpeg] spawn error: ${err?.code ?? err?.message ?? err}`);
       failed();
     });
     proc.stdout.on('error', failed);
@@ -73,9 +152,9 @@ export function openPipeline(source, decoder, url, slots, {
       children.delete(proc);
       if (!children.size) release();
       if (closed) return;
-      if (code !== 0 || (proc === output && !started)) {
+      if (code !== 0 || !started) {
         const line = stderrTail.trim().split('\n').pop();
-        if (line) onLog(`[${label}] exit ${code}: ${line}`);
+        if (line) onLog(`[ffmpeg] exit ${code}: ${line}`);
         return failed();
       }
       if (!children.size) {
@@ -88,11 +167,11 @@ export function openPipeline(source, decoder, url, slots, {
 
   try {
     stream.on('error', failed);
-    input = child(source, ['--ignore-config', '--force-ipv4', '--socket-timeout', '20', ...sourceArgs, '-f', 'bestaudio/best', '--no-playlist', '--no-warnings', '-o', '-', '--', url], 'ignore', 'yt-dlp');
+    input = spawnInput();
     const seek = offset > 0 ? ['-ss', String(Math.floor(offset))] : [];
-    output = child(decoder, ['-loglevel', 'error', '-i', 'pipe:0', ...seek, '-vn', '-f', 's16le', '-ar', '48000', '-ac', '2', 'pipe:1'], 'pipe', 'ffmpeg');
+    output = spawnOutput(seek);
     signal?.addEventListener('abort', cleanup, { once: true });
-    input.stdout.pipe(output.stdin);
+    input.stdout.pipe(output.stdin, { end: false });
     output.stdout.pipe(stream, { end: false });
     timer = setInterval(() => {
       if (paused()) last = Date.now();
