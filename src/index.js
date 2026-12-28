@@ -14,7 +14,7 @@ import {
 import { config, validateBotConfig } from "./config.js";
 import { formatDuration } from './player.js';
 import { isSpotifyInput, resolveSpotify } from "./spotify.js";
-import { isYouTubeUrl, looksLikeUrl, resolveYouTube } from "./youtube.js";
+import { extractYouTubeVideoId, isYouTubeUrl, looksLikeUrl, prefetchDirectAudioUrl, resolveYouTube } from "./youtube.js";
 
 validateBotConfig();
 
@@ -81,9 +81,17 @@ async function handlePlay(interaction) {
     }
     const resolve = isSpotify ? resolveSpotify : resolveYouTube;
     const hadQueue = Boolean(music.get(id));
-    // Resolve metadata and join voice in parallel so /play clears Discord's thinking state faster.
+    const willPlayNow = !music.get(id)?.current && !music.saved.get(id)?.current;
+    if (willPlayNow && !isSpotify && extractYouTubeVideoId(query)) {
+      prefetchDirectAudioUrl(query);
+    }
+    // Resolve metadata, prefetch direct audio URL, and join voice in parallel.
+    const resolveTask = resolve(query, by, remaining, job.signal).then(res => {
+      if (willPlayNow && res?.tracks?.[0]?.url) prefetchDirectAudioUrl(res.tracks[0].url);
+      return res;
+    });
     const [resolveOutcome, attachOutcome] = await Promise.allSettled([
-      resolve(query, by, remaining, job.signal),
+      resolveTask,
       music.attach(job, memberChannel, interaction.channel, valid),
     ]);
     if (resolveOutcome.status === 'rejected') {

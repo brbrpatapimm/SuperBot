@@ -38,7 +38,7 @@ function buildDecoderArgs(seek, outputFormat, volume, inputTarget = 'pipe:0') {
       '-c:a', 'libopus',
       '-b:a', '96k',
       '-vbr', 'on',
-      '-compression_level', '2',
+      '-compression_level', '0',
       '-frame_duration', '20',
       '-application', 'audio',
       '-f', 'ogg',
@@ -150,10 +150,10 @@ export function openPipeline(source, decoder, url, slots, {
     }, 1500).unref();
   }
 
-  function failed() {
+  function failed(info) {
     if (closed) return;
     cleanup();
-    fail();
+    fail(info);
   }
 
   function spawnInput() {
@@ -224,11 +224,11 @@ export function openPipeline(source, decoder, url, slots, {
     proc.stderr?.on('error', () => {});
     proc.on('error', err => {
       if (!closed) onLog(`[ffmpeg] spawn error: ${err?.code ?? err?.message ?? err}`);
-      failed();
+      failed({ fromDirect: usingDirect });
     });
-    proc.stdout.on('error', failed);
+    proc.stdout.on('error', () => failed({ fromDirect: usingDirect }));
     // Handle EPIPE if skip or stop closes the pipe early.
-    proc.stdin?.on('error', failed);
+    proc.stdin?.on('error', () => failed({ fromDirect: usingDirect }));
     proc.once('close', code => {
       children.delete(proc);
       if (closed) {
@@ -255,7 +255,7 @@ export function openPipeline(source, decoder, url, slots, {
       if (code !== 0 || !started) {
         const line = stderrTail.trim().split('\n').pop();
         if (line) onLog(`[ffmpeg] exit ${code}: ${line}`);
-        return failed();
+        return failed({ fromDirect: usingDirect });
       }
       if (!children.size) {
         clearInterval(timer);
@@ -266,7 +266,7 @@ export function openPipeline(source, decoder, url, slots, {
   }
 
   try {
-    stream.on('error', failed);
+    stream.on('error', () => failed({ fromDirect: usingDirect }));
     const seek = offset > 0 ? ['-ss', String(Math.floor(offset))] : [];
     if (usingDirect) {
       output = spawnOutput(seek, directUrl);
@@ -280,10 +280,10 @@ export function openPipeline(source, decoder, url, slots, {
     signal?.addEventListener('abort', cleanup, { once: true });
     timer = setInterval(() => {
       if (paused()) last = Date.now();
-      else if (Date.now() - last >= (started ? stall : startupLimit)) failed();
+      else if (Date.now() - last >= (started ? stall : startupLimit)) failed({ fromDirect: usingDirect });
     }, interval);
     timer.unref();
-    return { stream, cleanup, outputFormat, ready };
+    return { stream, cleanup, outputFormat, ready, isDirect: () => usingDirect };
   } catch (err) {
     cleanup();
     throw err;

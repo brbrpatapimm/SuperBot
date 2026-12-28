@@ -20,6 +20,10 @@ const YOUTUBE_FETCH_HEADERS = {
   "Accept-Language": "en-US,en;q=0.9",
 };
 
+const DIRECT_URL_TTL_MS = 90_000;
+const DIRECT_URL_CACHE_MAX = 32;
+const directUrlCache = new Map();
+
 let cachedFfmpegPath = null;
 export const searches = new Slots(config.maxSearches);
 export const streams = new Slots(config.maxStreams);
@@ -236,6 +240,51 @@ export function extractFirstSearchVideo(html, requestedBy) {
   return null;
 }
 
+async function fetchYouTubeInnerTubeMeta(videoId, signal) {
+  const watchUrl = `https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}`;
+  const res = await fetch("https://www.youtube.com/youtubei/v1/player?prettyPrint=false", {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      "User-Agent": "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip",
+      "X-YouTube-Client-Name": "3",
+      "X-YouTube-Client-Version": "20.10.38",
+    },
+    body: JSON.stringify({
+      context: {
+        client: {
+          clientName: "ANDROID",
+          clientVersion: "20.10.38",
+          osName: "Android",
+          osVersion: "14",
+          androidSdkVersion: 34,
+          hl: "en",
+          gl: "US",
+        },
+      },
+      videoId,
+      contentCheckOk: true,
+      racyCheckOk: true,
+    }),
+    signal: fetchSignal(signal, 3500),
+  });
+  if (!res.ok) return null;
+  const data = await res.json();
+  const details = data?.videoDetails;
+  if (!details?.title) return null;
+  const thumbs = details.thumbnail?.thumbnails;
+  const thumbnail = Array.isArray(thumbs) && thumbs.length > 0 ? thumbs[thumbs.length - 1]?.url ?? null : null;
+  const duration = Number(details.lengthSeconds);
+  return {
+    id: videoId,
+    title: details.title,
+    uploader: details.author,
+    duration: Number.isFinite(duration) && duration > 0 ? duration : 0,
+    url: watchUrl,
+    thumbnail,
+  };
+}
+
 async function fetchYouTubeOEmbed(videoId, requestedBy, signal) {
   const watchUrl = `https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}`;
   const endpoint = `https://www.youtube.com/oembed?url=${encodeURIComponent(watchUrl)}&format=json`;
@@ -275,9 +324,21 @@ export async function resolveYouTube(input, requestedBy, maxTracks = config.maxQ
   const videoId = isUrl ? extractYouTubeVideoId(trimmed) : null;
 
   if (videoId) {
-    // Try oEmbed first so single video URLs avoid spawning Python/yt-dlp on low-CPU hosts.
+    // Run oEmbed and InnerTube metadata in parallel so single URLs get real duration without spawning yt-dlp.
     try {
-      const normalized = await fetchYouTubeOEmbed(videoId, requestedBy, signal);
+      const [oembedResult, metaResult] = await Promise.allSettled([
+        fetchYouTubeOEmbed(videoId, requestedBy, signal),
+        fetchYouTubeInnerTubeMeta(videoId, signal),
+      ]);
+      const oembed = oembedResult.status === 'fulfilled' ? oembedResult.value : null;
+      const meta = metaResult.status === 'fulfilled' ? metaResult.value : null;
+      if (oembed) {
+        if (!oembed.durationSec && meta?.duration) {
+          oembed.durationSec = Math.max(0, Math.round(meta.duration));
+        }
+        return { label: oembed.title, tracks: [oembed] };
+      }
+      const normalized = meta ? normalizeYouTubeEntry(meta, requestedBy) : null;
       if (normalized) {
         return { label: normalized.title, tracks: [normalized] };
       }
@@ -344,7 +405,30 @@ export async function resolveYouTube(input, requestedBy, maxTracks = config.maxQ
   return { label, tracks };
 }
 
-async function resolveDirectAudioUrl(ytDlpPath, videoUrl, signal) {
+function canonicalizeVideoUrl(videoUrl) {
+  const id = extractYouTubeVideoId(videoUrl);
+  return id ? `https://www.youtube.com/watch?v=${id}` : videoUrl;
+}
+
+function pruneDirectUrlCache() {
+  const now = Date.now();
+  for (const [key, entry] of directUrlCache) {
+    if (entry.expiresAt <= now) directUrlCache.delete(key);
+  }
+  while (directUrlCache.size >= DIRECT_URL_CACHE_MAX) {
+    const oldest = directUrlCache.keys().next().value;
+    if (oldest === undefined) break;
+    directUrlCache.delete(oldest);
+  }
+}
+
+export function invalidateDirectAudioUrl(videoUrl) {
+  if (!videoUrl) return;
+  directUrlCache.delete(videoUrl);
+  directUrlCache.delete(canonicalizeVideoUrl(videoUrl));
+}
+
+async function fetchDirectAudioUrl(ytDlpPath, videoUrl) {
   try {
     const { stdout } = await execute(
       ytDlpPath,
@@ -360,7 +444,6 @@ async function resolveDirectAudioUrl(ytDlpPath, videoUrl, signal) {
         '--', videoUrl,
       ],
       {
-        signal,
         timeout: 15_000,
         maxBuffer: 256 * 1024,
         windowsHide: true,
@@ -372,28 +455,78 @@ async function resolveDirectAudioUrl(ytDlpPath, videoUrl, signal) {
     const parsed = new URL(lines[0]);
     return parsed.protocol === 'https:' ? parsed.href : null;
   } catch {
-    signal?.throwIfAborted();
     return null;
   }
 }
 
+function getOrStartDirectAudioUrl(videoUrl) {
+  const key = canonicalizeVideoUrl(videoUrl);
+  const existing = directUrlCache.get(key);
+  if (existing && existing.expiresAt > Date.now()) {
+    return existing.promise;
+  }
+  pruneDirectUrlCache();
+  const promise = resolveYtDlp()
+    .then(ytDlp => fetchDirectAudioUrl(ytDlp.path, videoUrl))
+    .then(url => {
+      if (!url && directUrlCache.get(key)?.promise === promise) {
+        directUrlCache.delete(key);
+      }
+      return url;
+    })
+    .catch(() => {
+      if (directUrlCache.get(key)?.promise === promise) {
+        directUrlCache.delete(key);
+      }
+      return null;
+    });
+  directUrlCache.set(key, { promise, expiresAt: Date.now() + DIRECT_URL_TTL_MS });
+  return promise;
+}
+
+export function prefetchDirectAudioUrl(videoUrl) {
+  if (!videoUrl || !isYouTubeUrl(videoUrl)) return;
+  void getOrStartDirectAudioUrl(videoUrl);
+}
+
+function awaitWithSignal(promise, signal) {
+  if (!signal) return promise;
+  signal.throwIfAborted();
+  return new Promise((resolve, reject) => {
+    const onAbort = () => reject(signal.reason ?? Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+    signal.addEventListener('abort', onAbort, { once: true });
+    promise.then(
+      value => { signal.removeEventListener('abort', onAbort); resolve(value); },
+      err => { signal.removeEventListener('abort', onAbort); reject(err); }
+    );
+  });
+}
+
+async function resolveDirectAudioUrl(ytDlpPath, videoUrl, signal) {
+  void ytDlpPath;
+  return awaitWithSignal(getOrStartDirectAudioUrl(videoUrl), signal);
+}
+
 export async function spawnAudioPipeline(videoUrl, options = {}) {
   if (!isYouTubeUrl(videoUrl)) throw Error('Invalid audio URL.');
+  const { skipDirect = false, ...pipelineOptions } = options;
   const [binary, ytDlp] = await Promise.all([resolveFfmpegPath(), resolveYtDlp()]);
   // Give a previous stream time to exit after /skip before rejecting a full pool.
   for (let n = 0; n < 40 && streams.used >= streams.limit; n++) {
-    await wait(50, undefined, { signal: options.signal });
+    await wait(50, undefined, { signal: pipelineOptions.signal });
   }
-  options.signal?.throwIfAborted();
+  pipelineOptions.signal?.throwIfAborted();
   // Resolve a direct HTTPS URL first so Python exits before FFmpeg streams audio;
   // falls back to yt-dlp pipe with multi-client retry if extraction or direct fetch fails.
-  const directUrl = await resolveDirectAudioUrl(ytDlp.path, videoUrl, options.signal);
-  options.signal?.throwIfAborted();
+  const directWaitStart = Date.now();
+  const directUrl = skipDirect ? null : await resolveDirectAudioUrl(ytDlp.path, videoUrl, pipelineOptions.signal);
+  if (!skipDirect) console.log(`[play] direct=${Boolean(directUrl)} wait=${Date.now() - directWaitStart}ms`);
+  pipelineOptions.signal?.throwIfAborted();
   return openPipeline(ytDlp.path, binary, videoUrl, streams, {
-    ...options,
+    ...pipelineOptions,
     directUrl,
-    prebufferBytes: 16 * 1024,
-    prebufferMs: 350,
+    prebufferBytes: 4 * 1024,
+    prebufferMs: 150,
     sourceArgs: ytDlp.args,
     playerClients: [{ client: 'ios_producer', sourceArgs: [] }, 'default,-visionos', 'web_embedded'],
   });

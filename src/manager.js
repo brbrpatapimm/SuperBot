@@ -1,6 +1,7 @@
 import { GuildQueue } from './player.js';
 import { Reservations } from './sessions.js';
 import { PermissionsBitField } from 'discord.js';
+import { prefetchDirectAudioUrl } from './youtube.js';
 
 export function mayJoin(channel) {
   const me = channel?.guild?.members?.me;
@@ -89,6 +90,10 @@ export class MusicManager {
       this.queues.set(id, q);
     }
     try {
+      const pendingState = fresh && this.saved.get(id);
+      if (pendingState?.current?.url && !pendingState.paused) {
+        prefetchDirectAudioUrl(pendingState.current.url);
+      }
       await q.connect(channel);
       job.signal.throwIfAborted();
       if (q.destroyed || this.get(id) !== q || q.voiceChannelId !== channel.id || !valid() || !mayJoin(channel)) {

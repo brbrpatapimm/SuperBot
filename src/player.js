@@ -7,7 +7,7 @@ import {
 } from "@discordjs/voice";
 import { EmbedBuilder } from "discord.js";
 import { config } from "./config.js";
-import { resolveYouTube, spawnAudioPipeline } from './youtube.js';
+import { invalidateDirectAudioUrl, resolveYouTube, spawnAudioPipeline } from './youtube.js';
 import { connectVoice } from './voice.js';
 
 const MAX_CONSECUTIVE_FAILURES = 5;
@@ -52,7 +52,12 @@ export class GuildQueue {
       if (old?.resource && old.resource === this.activeResource) this.finish('end');
     });
     this.player.on('error', err => {
-      if (this.attempt && (!err.resource || err.resource === this.activeResource)) this.finish('error');
+      if (!this.attempt || (err.resource && err.resource !== this.activeResource)) return;
+      if (this.attempt.usedDirect && !this.attempt.retriedDirect) {
+        this.retryDirectFallback(this.attempt);
+        return;
+      }
+      this.finish('error');
     });
     this.player.on(AudioPlayerStatus.Playing, (_, state) => {
       if (state.resource !== this.activeResource) return;
@@ -149,6 +154,10 @@ export class GuildQueue {
     if (this.destroyed || (!this.attempt && !(reason === 'skip' && this.paused))) return;
     const track = this.current;
     const played = this.activeResource?.playbackDuration ?? 0;
+    if (reason === 'end' && played === 0 && this.attempt?.usedDirect && !this.attempt.retriedDirect) {
+      this.retryDirectFallback(this.attempt);
+      return;
+    }
     this.cleanupActiveStream();
     this.current = null;
     this.offset = 0;
@@ -170,6 +179,40 @@ export class GuildQueue {
       this.tracks.push(track);
     }
     this.playNext();
+  }
+
+  retryDirectFallback(attempt) {
+    if (this.destroyed || this.attempt !== attempt || attempt.retriedDirect || !this.current) return false;
+    const resumeAt = this.position;
+    if (this.current.url) invalidateDirectAudioUrl(this.current.url);
+    console.warn(`[play] ${this.guildId} direct stream failed at ${resumeAt}s, retrying via yt-dlp pipe`);
+    const wasAnnounced = Boolean(attempt.announced);
+    this.cleanupActiveStream();
+    this.offset = resumeAt;
+    this.paused = false;
+    this.persist();
+    const nextAttempt = {
+      controller: new AbortController(),
+      startedAt: Date.now(),
+      firstAudioMs: null,
+      announced: wasAnnounced,
+      retriedDirect: true,
+      skipDirect: true,
+      usedDirect: false,
+    };
+    this.attempt = nextAttempt;
+    this.playTrack(this.current, nextAttempt).catch(error => {
+      if (this.attempt !== nextAttempt) return;
+      if (error.code === 'BUSY') {
+        this.safeSend('All audio slots are busy. Use /resume to retry.');
+        this.paused = true;
+        this.cleanupActiveStream();
+        this.persist();
+        return;
+      }
+      this.finish('error');
+    });
+    return true;
   }
 
   playNext() {
@@ -214,18 +257,27 @@ export class GuildQueue {
     if (this.destroyed) return;
     if (!track.url) throw new Error(`Missing audio URL for "${track.title}".`);
 
-    const { stream, cleanup, outputFormat, ready } = await spawnAudioPipeline(track.url, {
+    const { stream, cleanup, outputFormat, ready, isDirect } = await spawnAudioPipeline(track.url, {
       signal,
       offset: this.offset,
       volume: this.volume,
+      skipDirect: Boolean(attempt.skipDirect),
       paused: () => this.paused || this.player.state.status === AudioPlayerStatus.AutoPaused,
       onFirstChunk: () => {
         if (attempt.startedAt && attempt.firstAudioMs == null) {
           attempt.firstAudioMs = Date.now() - attempt.startedAt;
         }
       },
-      fail: () => { if (this.attempt === attempt) this.finish('error'); }
+      fail: info => {
+        if (this.attempt !== attempt) return;
+        if ((info?.fromDirect || attempt.usedDirect) && !attempt.retriedDirect) {
+          this.retryDirectFallback(attempt);
+          return;
+        }
+        this.finish('error');
+      }
     });
+    attempt.usedDirect = Boolean(isDirect?.());
     if (this.attempt !== attempt) {
       cleanup();
       return;
