@@ -35,14 +35,23 @@ function clampPage(queue, rawPage) {
   return Math.max(1, Math.min(parsed, pages));
 }
 
-function buildQueueReplyPayload(queue, rawPage, { saved = false } = {}) {
+function formatQueueCommandMention(interaction) {
+  const guildCmd = interaction.guild?.commands?.cache?.find((c) => c.name === "queue");
+  const appCmd = interaction.client?.application?.commands?.cache?.find((c) => c.name === "queue");
+  const cmdId = guildCmd?.id ?? appCmd?.id;
+  return cmdId ? `</queue:${cmdId}>` : "`/queue`";
+}
+
+function buildQueueReplyPayload(queue, rawPage, { saved = false, content } = {}) {
   const page = clampPage(queue, rawPage);
   const embed = queuePage(queue, page, formatDuration);
   if (saved) embed.title += " · Saved";
-  return {
+  const payload = {
     embeds: [embed],
     components: buildQueueComponents(queue, page, { saved }),
   };
+  if (content) payload.content = content;
+  return payload;
 }
 
 function buildRetiredPayload(queue, state) {
@@ -148,9 +157,10 @@ export async function handleComponentInteraction(interaction, music) {
     }
 
     if (action === "queue") {
+      const hint = `Tambah lagu: ${formatQueueCommandMention(interaction)}`;
       if (queue && (queue.current || queue.tracks.length > 0)) {
         await interaction.reply({
-          ...buildQueueReplyPayload(queue, 1),
+          ...buildQueueReplyPayload(queue, 1, { content: hint }),
           flags: MessageFlags.Ephemeral,
         });
         return true;
@@ -158,12 +168,12 @@ export async function handleComponentInteraction(interaction, music) {
       const saved = music.saved.get(id);
       if (saved) {
         await interaction.reply({
-          ...buildQueueReplyPayload(saved, 1, { saved: true }),
+          ...buildQueueReplyPayload(saved, 1, { saved: true, content: hint }),
           flags: MessageFlags.Ephemeral,
         });
         return true;
       }
-      await replyEphemeral(interaction, "The queue is empty.");
+      await replyEphemeral(interaction, `The queue is empty. ${hint}`);
       return true;
     }
 

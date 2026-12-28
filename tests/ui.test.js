@@ -15,10 +15,13 @@ import { MusicManager } from "../src/manager.js";
 import { GuildQueue } from "../src/player.js";
 import { SessionStore } from "../src/sessions.js";
 
-test("commands include /help (11 total)", () => {
+test("commands include /help and /queue accepts optional song query (11 total)", () => {
   const names = commandDefinitions.map((c) => c.name);
   assert.equal(names.length, 11);
   assert.ok(names.includes("help"));
+  const queueCmd = commandDefinitions.find((c) => c.name === "queue");
+  assert.equal(queueCmd.options[0].name, "song");
+  assert.equal(queueCmd.options[0].required, false);
 });
 
 test("progress bar and loop cycle handle normal and live values", () => {
@@ -42,7 +45,18 @@ test("now playing payload renders Components V2 Stealth Container with requester
       requestedByAvatar: "https://cdn.discordapp.com/avatars/123/abc.png",
       thumbnail: "https://example.com/art.jpg",
     },
-    tracks: [{ title: "Next Song", durationSec: 200 }],
+    tracks: [
+      {
+        title: "Next Song",
+        artist: "Artist One",
+        displayUrl: "https://youtu.be/next1",
+        durationSec: 200,
+        thumbnail: "https://example.com/next1.jpg",
+      },
+      { title: "Third Song", durationSec: 185 },
+      { title: "Fourth Song", durationSec: 210 },
+      { title: "Fifth Song", durationSec: 150 },
+    ],
     volume: 65,
     loopMode: "track",
     paused: false,
@@ -65,11 +79,31 @@ test("now playing payload renders Components V2 Stealth Container with requester
   const gallery = json.components.find((c) => c.type === ComponentType.MediaGallery);
   assert.equal(gallery.items[0].media.url, "https://example.com/banner.gif");
 
-  const section = json.components.find((c) => c.type === ComponentType.Section);
+  const sections = json.components.filter((c) => c.type === ComponentType.Section);
+  assert.equal(sections.length, 2);
+  const section = sections[0];
   assert.equal(section.accessory.type, ComponentType.Thumbnail);
   assert.equal(section.accessory.media.url, "https://cdn.discordapp.com/avatars/123/abc.png");
   assert.match(section.components[0].content, /NOW PLAYING · Spotify · LOOP: TRACK/);
   assert.match(section.components[0].content, /Kids/);
+
+  // Mini Queue Preview (#1-#3) shows cover for #1 and previews next 2 tracks with overflow count.
+  const queueSection = sections[1];
+  assert.equal(queueSection.accessory.type, ComponentType.Thumbnail);
+  assert.equal(queueSection.accessory.media.url, "https://example.com/next1.jpg");
+  const previewContent = queueSection.components[0].content;
+  assert.match(previewContent, /UP NEXT · 4 IN QUEUE \(\+1 more\)/);
+  assert.match(previewContent, /#1.*Next Song.*Artist One.*3:20/);
+  assert.match(previewContent, /#2.*Third Song.*3:05/);
+  assert.match(previewContent, /#3.*Fourth Song.*3:30/);
+  assert.doesNotMatch(previewContent, /Fifth Song/);
+
+  // Empty queue omits the Mini Queue Preview section.
+  const emptyQueueJson = buildNowPlayingPayload(
+    { ...queue, tracks: [] },
+    { state: "playing", bannerUrl: "https://example.com/banner.gif" }
+  ).components[0].toJSON();
+  assert.equal(emptyQueueJson.components.filter((c) => c.type === ComponentType.Section).length, 1);
 
   const collapsedRows = json.components.filter((c) => c.type === ComponentType.ActionRow);
   assert.equal(collapsedRows.length, 1);
@@ -100,7 +134,7 @@ test("now playing payload renders Components V2 Stealth Container with requester
   assert.ok(customIds.includes("sb:shuffle"));
   assert.ok(customIds.includes("sb:refresh"));
   assert.equal(expandedRows[2].components[1].url, "https://open.spotify.com/track/123");
-  assert.equal(expandedRows[1].components[4].disabled, true);
+  assert.equal(expandedRows[1].components[4].disabled, false);
 
   // Stopped state collapses drawer and disables all transport buttons.
   const stopped = buildNowPlayingPayload(
@@ -108,6 +142,7 @@ test("now playing payload renders Components V2 Stealth Container with requester
     { state: "stopped", bannerUrl: "https://example.com/banner.gif" }
   ).components[0].toJSON();
   const stoppedSection = stopped.components.find((c) => c.type === ComponentType.Section);
+  assert.equal(stopped.components.filter((c) => c.type === ComponentType.Section).length, 1);
   assert.match(stoppedSection.components[0].content, /STOPPED · Spotify/);
   const stoppedRows = stopped.components.filter((c) => c.type === ComponentType.ActionRow);
   assert.equal(stoppedRows.length, 1);
@@ -222,6 +257,23 @@ test("component interactions enforce voice check, cycle loop, help menu, and val
   });
   await handleComponentInteraction(helpSel, manager);
   assert.match(helpSel.calls.updates[0].embeds[0].toJSON().title, /Controls/);
+
+    // Queue button returns queue embed + clickable /queue command mention.
+  const queueBtn = makeInteraction({
+    isButton: () => true,
+    customId: "sb:queue",
+    client: {
+      application: {
+        commands: {
+          cache: [{ id: "1234567890", name: "queue" }],
+        },
+      },
+    },
+  });
+  await handleComponentInteraction(queueBtn, manager);
+  assert.equal(queueBtn.calls.replies.length, 1);
+  assert.match(queueBtn.calls.replies[0].content, /<\/queue:1234567890>/);
+  assert.equal(queueBtn.calls.replies[0].embeds.length, 1);
 
   // Volume modal rejects out-of-range value and accepts valid value.
   const badVol = makeInteraction({

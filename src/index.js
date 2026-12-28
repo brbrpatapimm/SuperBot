@@ -56,7 +56,7 @@ function queueShortcutRow(count) {
   );
 }
 
-async function handlePlay(interaction) {
+async function handlePlay(interaction, queryOverride) {
   const memberChannel = interaction.member?.voice?.channel;
   if (!memberChannel) {
     await replyEphemeral(interaction, "Join a voice channel before using `/play`.");
@@ -82,7 +82,7 @@ async function handlePlay(interaction) {
   try {
     await interaction.deferReply();
     job.signal.throwIfAborted();
-    const query = interaction.options.getString('query', true).trim();
+    const query = (queryOverride ?? interaction.options.getString('query', true)).trim();
     const by = interaction.user.tag ?? interaction.user.username;
     const count = music.get(id)?.tracks.length ?? music.saved.get(id)?.tracks.length ?? 0;
     const remaining = config.maxQueueSize - count;
@@ -205,14 +205,13 @@ client.on(Events.InteractionCreate, async (interaction) => {
   try {
     const id = interaction.guildId;
     let queue = music.get(id);
-    if (!queue && interaction.commandName === 'queue' && music.saved.has(id)) {
+    if (!queue && interaction.commandName === 'queue' && music.saved.has(id) && !interaction.options.getString('song')?.trim()) {
       const state = music.saved.get(id);
-      const requestedPage = interaction.options.getInteger('page') ?? 1;
-      const page = queuePage(state, requestedPage, formatDuration);
+      const page = queuePage(state, 1, formatDuration);
       page.title += ' · Saved';
       await interaction.reply({
         embeds: [page],
-        components: buildQueueComponents(state, requestedPage, { saved: true }),
+        components: buildQueueComponents(state, 1, { saved: true }),
       });
       return;
     }
@@ -297,15 +296,19 @@ client.on(Events.InteractionCreate, async (interaction) => {
       }
 
       case "queue": {
+        const song = interaction.options.getString('song')?.trim();
+        if (song) {
+          await handlePlay(interaction, song);
+          return;
+        }
         if (!queue || (!queue.current && queue.tracks.length === 0)) {
           await replyEphemeral(interaction, "The queue is empty.");
           return;
         }
-        const requestedPage = interaction.options.getInteger('page') ?? 1;
-        const page = queuePage(queue, requestedPage, formatDuration);
+        const page = queuePage(queue, 1, formatDuration);
         await interaction.reply({
           embeds: [page],
-          components: buildQueueComponents(queue, requestedPage),
+          components: buildQueueComponents(queue, 1),
         });
         return;
       }

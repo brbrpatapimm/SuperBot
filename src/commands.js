@@ -24,8 +24,13 @@ export const commandDefinitions = [
     .setDescription("Stop playback, clear the queue, and leave the voice channel"),
   new SlashCommandBuilder()
     .setName("queue")
-    .setDescription("Show the current track and upcoming queue")
-    .addIntegerOption(opt => opt.setName('page').setDescription('Queue page').setMinValue(1)),
+    .setDescription("Show the queue, or add a song by title, YouTube URL, or Spotify URL")
+    .addStringOption((opt) =>
+      opt
+        .setName("song")
+        .setDescription("Song title, YouTube URL, or Spotify URL to add to the queue")
+        .setRequired(false)
+    ),
   new SlashCommandBuilder()
     .setName("nowplaying")
     .setDescription("Show details for the current track"),

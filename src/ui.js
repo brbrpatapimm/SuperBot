@@ -180,16 +180,17 @@ export function buildNowPlayingPayload(
       ? `\`${formatTime(Math.min(posSec, durSec))}\`  ${buildProgressBar(posSec, durSec)}  \`${fmt(durSec)}\``
       : `${buildProgressBar(0, 0)}  \`${fmt(0)}\``;
 
-  const upNextTrack = queue?.tracks?.[0];
+  const previewTracks = active ? (queue?.tracks ?? []).slice(0, 3) : [];
+  const upNextTrack = previewTracks[0];
   const queuedCount = queue?.tracks?.length ?? 0;
   const vol = queue?.volume ?? 50;
   const loopMode = queue?.loopMode ?? "off";
   const paused = state === "paused" || Boolean(queue?.paused);
   const expanded = active && Boolean(expandedOverride ?? queue?.advancedExpanded);
 
-  const upNext = active
+  const stateNote = active
     ? upNextTrack
-      ? `Up next: ${clipText(upNextTrack.title, 44)}`
+      ? null
       : "Queue empty"
     : state === "stopped"
       ? "Session cleared"
@@ -237,14 +238,59 @@ export function buildNowPlayingPayload(
   }
 
   const metaParts = [
-    upNext,
+    stateNote,
     `Vol ${vol}%`,
     `Req: ${requesterName}${active && queuedCount ? ` · ${queuedCount} queued` : ""}`,
-  ];
+  ].filter(Boolean);
 
   container.addTextDisplayComponents(
     new TextDisplayBuilder().setContent(`${progressLine}\n-# ${metaParts.join(" · ")}`)
   );
+
+  if (previewTracks.length > 0) {
+    container.addSeparatorComponents(
+      new SeparatorBuilder().setDivider(true).setSpacing(SeparatorSpacingSize.Small)
+    );
+
+    const remainingCount = Math.max(0, queuedCount - previewTracks.length);
+    const queueHeader = remainingCount > 0
+      ? `-# UP NEXT · ${queuedCount} IN QUEUE (+${remainingCount} more)`
+      : `-# UP NEXT · ${queuedCount} IN QUEUE`;
+    const previewLines = [queueHeader];
+
+    for (let i = 0; i < previewTracks.length; i += 1) {
+      const item = previewTracks[i];
+      const itemTitle = clipText(item?.title || "Untitled track", i === 0 ? 48 : 42);
+      const itemUrl = safeHttpsUrl(item?.displayUrl);
+      const itemDur = Math.floor(Number(item?.durationSec) || 0);
+      const durPart = itemDur > 0 ? ` · \`${fmt(itemDur)}\`` : "";
+
+      if (i === 0) {
+        const linkedTitle = itemUrl ? `[**${itemTitle}**](${itemUrl})` : `**${itemTitle}**`;
+        const artistPart = item?.artist ? ` — ${clipText(item.artist, 32)}` : "";
+        previewLines.push(`**#1** ${linkedTitle}${artistPart}${durPart}`);
+      } else {
+        const linkedTitle = itemUrl ? `[${itemTitle}](${itemUrl})` : itemTitle;
+        previewLines.push(`-# **#${i + 1}** ${linkedTitle}${durPart}`);
+      }
+    }
+
+    const nextText = new TextDisplayBuilder().setContent(previewLines.join("\n"));
+    const upNextThumb = safeHttpsUrl(upNextTrack?.thumbnail);
+    if (upNextThumb) {
+      container.addSectionComponents(
+        new SectionBuilder()
+          .addTextDisplayComponents(nextText)
+          .setThumbnailAccessory(
+            new ThumbnailBuilder()
+              .setURL(upNextThumb)
+              .setDescription(`Up next: ${clipText(upNextTrack.title || "Next track", 80)}`)
+          )
+      );
+    } else {
+      container.addTextDisplayComponents(nextText);
+    }
+  }
 
   container.addSeparatorComponents(
     new SeparatorBuilder().setDivider(true).setSpacing(SeparatorSpacingSize.Small)
@@ -415,7 +461,7 @@ export function buildHelpPayload(category = "overview") {
       .setTitle("Queue & Audio Commands")
       .setDescription(
         [
-          "`/queue [page]` — Lihat lagu aktif dan antrean per halaman dengan navigasi tombol.",
+          "`/queue [song]` — Lihat antrean lagu, atau langsung tambah lagu dari judul/URL YouTube atau Spotify.",
           "`/nowplaying` — Tampilkan kartu lagu aktif lengkap dengan progress bar dan kontrol.",
           "`/shuffle` — Acak urutan lagu yang ada di antrean.",
           "`/loop <mode>` — Ubah mode ulang: `off`, `track`, atau `queue`.",
@@ -453,7 +499,7 @@ export function buildHelpPayload(category = "overview") {
         {
           name: "Queue & Audio",
           value: [
-            "`/queue [page]` — Lihat antrean",
+            "`/queue [song]` — Lihat antrean / tambah lagu",
             "`/nowplaying` — Panel lagu aktif",
             "`/shuffle` — Acak antrean",
             "`/loop <mode>` — `off` / `track` / `queue`",
