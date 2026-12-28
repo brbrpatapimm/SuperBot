@@ -18,6 +18,9 @@ export const config = {
   maxQueueSize: parsePositiveInt(process.env.MAX_QUEUE_SIZE, 100, 1, 500),
   defaultVolume: parsePositiveInt(process.env.DEFAULT_VOLUME, 50, 1, 150),
   port: parsePositiveInt(process.env.PORT, 0, 0, 65535),
+  queueDb: process.env.QUEUE_DB?.trim() || 'data/superbot.sqlite',
+  maxSearches: parsePositiveInt(process.env.MAX_SEARCHES, 3, 1, 32),
+  maxStreams: parsePositiveInt(process.env.MAX_STREAMS, 4, 1, 64),
 };
 
 export function hasSpotifyCredentials() {

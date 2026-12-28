@@ -4,13 +4,13 @@ SuperBot plays YouTube audio and Spotify track, album, or playlist links inside 
 
 ## Quick Start
 
-You need Node.js 20 or newer, `yt-dlp`, and FFmpeg. If system FFmpeg is missing, the bot falls back to the optional `ffmpeg-static` package.
+You need Node.js 24 or newer, `yt-dlp`, and FFmpeg. If system FFmpeg is missing, the bot falls back to the optional `ffmpeg-static` package.
 
 ```sh
 git clone https://github.com/brbrpatapimm/SuperBot.git
 cd SuperBot
 cp .env.example .env
-npm install
+npm ci --include=optional
 npm run register
 npm start
 ```
@@ -32,7 +32,7 @@ Before running the last two commands, add `DISCORD_TOKEN` and `DISCORD_CLIENT_ID
 - `/pause` and `/resume`: pause or resume the current track.
 - `/skip`: advance past the current track.
 - `/stop`: stop playback, clear the queue, and leave the voice channel.
-- `/queue`: show the current track and up to 15 upcoming tracks, plus current volume and loop mode.
+- `/queue [page]`: show the current track and up to 10 upcoming tracks per page, plus current volume and loop mode.
 - `/nowplaying`: show details for the current track.
 - `/volume <level>`: set playback volume from `1` to `150` using logarithmic scaling.
 - `/loop <mode>`: repeat `off`, `track`, or `queue`.
@@ -53,17 +53,30 @@ All variables are listed in `.env.example`:
 - `DEFAULT_VOLUME` (default `50`, range `1` to `150`): starting volume percentage.
 - `PORT` (optional, range `0` to `65535`): when set above `0`, starts an HTTP server on `0.0.0.0` serving `/` and `/health` with JSON status (`200` when ready, `503` while starting).
 
+- `MAX_SEARCHES` (default `3`) limits concurrent yt-dlp searches.
+- `MAX_STREAMS` (default `4`) limits simultaneous audio pipelines.
+- `QUEUE_DB` (default `data/superbot.sqlite`) must be writable and persistent.
+- `DATABASE_URL` selects PostgreSQL instead of SQLite. Use a dedicated database with TLS and certificate verification. The bot creates `superbot_sessions` on first use.
+
+## Session recovery
+
+Run one instance per database. Queue changes are saved per server and progress is checkpointed every 15 seconds. After a restart the bot only rejoins a channel with a human listener and voice permissions. Paused sessions stay paused. Use `/resume` in the original channel to recover a waiting session, or `/stop` to delete it. Seeking through a pipe may take time for long tracks. Live streams return to the live edge.
+
+Use the SQLite backup API or stop the bot before copying its data directory. For PostgreSQL use `pg_dump` and test restores in a separate database.
+
+When `PORT` is enabled, `/health/live` reports process availability. `/health/ready` also checks Discord readiness, the latest FFmpeg and yt-dlp probes, and storage errors. Run `npm run register` once after upgrading to add the optional queue page argument.
+
 ## Deploy with Docker
 
-The `Dockerfile` builds on `node:22-bookworm-slim` with `ffmpeg`, `python3`, and the latest `yt-dlp` binary downloaded during image build. It skips optional npm dependencies and runs as non-root user `botuser`.
+The `Dockerfile` builds on `node:24-bookworm-slim` with `ffmpeg`, `python3`, and the latest `yt-dlp` binary downloaded during image build. It includes the native voice dependencies and runs as non-root user `botuser`.
 
 ```sh
 docker build -t superbot .
-docker run -d --name superbot --restart unless-stopped --env-file .env superbot
+docker run -d --name superbot --restart unless-stopped --env-file .env -v superbot-data:/app/data superbot
 docker exec superbot npm run register
 ```
 
-On platforms that detect Dockerfiles automatically (such as Railway), set the environment variables in the dashboard and run `npm run register` once. On panel hosts like Wispbyte or Bot-Hosting, make sure Node.js 20+, `yt-dlp`, and FFmpeg (or `ffmpeg-static`) are available.
+On platforms that detect Dockerfiles automatically (such as Railway), set the environment variables in the dashboard and run `npm run register` once. On panel hosts like Wispbyte or Bot-Hosting, make sure Node.js 24+, `yt-dlp`, and FFmpeg (or `ffmpeg-static`) are available.
 
 ## Verification
 
@@ -71,7 +84,10 @@ Run syntax checks across all files in `src/` with:
 
 ```sh
 npm run check
+npm test
 ```
+
+The FFmpeg test uses synthetic silence and skips if the binary is unavailable. Set `SUPERBOT_TEST_DATABASE_URL` to an isolated test database for the PostgreSQL integration test. CI provides both services.
 
 ## Limitations
 

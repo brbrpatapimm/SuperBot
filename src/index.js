@@ -1,8 +1,8 @@
-import http from "node:http";
-import {
-  AudioPlayerStatus,
-  VoiceConnectionStatus,
-} from "@discordjs/voice";
+import { AudioPlayerStatus } from '@discordjs/voice';
+import { monitor } from './health.js';
+import { MusicManager } from './manager.js';
+import { openStore } from './storage.js';
+import { queuePage } from './queue-page.js';
 import {
   Client,
   EmbedBuilder,
@@ -12,17 +12,19 @@ import {
   PermissionsBitField,
 } from "discord.js";
 import { config, validateBotConfig } from "./config.js";
-import { MusicManager, formatDuration } from "./player.js";
+import { formatDuration } from './player.js';
 import { isSpotifyInput, resolveSpotify } from "./spotify.js";
 import { resolveYouTube } from "./youtube.js";
 
 validateBotConfig();
 
 const client = new Client({
+  allowedMentions: { parse: [], repliedUser: false },
   intents: [GatewayIntentBits.Guilds, GatewayIntentBits.GuildVoiceStates],
 });
 
-const music = new MusicManager();
+const music = new MusicManager(await openStore(config.queueDb));
+const shutdown = monitor(client, music);
 
 function replyEphemeral(interaction, content) {
   if (interaction.deferred || interaction.replied) {
@@ -62,92 +64,43 @@ async function handlePlay(interaction) {
     return;
   }
 
-  const existingQueue = music.get(interaction.guildId);
-  if (existingQueue?.voiceChannelId && memberChannel.id !== existingQueue.voiceChannelId) {
-    await replyEphemeral(interaction, "The bot is already active in another voice channel.");
-    return;
+  const id = interaction.guildId;
+  const job = music.reserve(id, memberChannel.id);
+  const valid = () => interaction.member?.voice?.channelId === memberChannel.id;
+  try {
+    await interaction.deferReply();
+    job.signal.throwIfAborted();
+    const query = interaction.options.getString('query', true).trim();
+    const by = interaction.user.tag ?? interaction.user.username;
+    const count = music.get(id)?.tracks.length ?? music.saved.get(id)?.tracks.length ?? 0;
+    const remaining = config.maxQueueSize - count;
+    if (remaining <= 0) throw Error('Queue full. Use /resume or /stop.');
+    const resolve = isSpotifyInput(query) ? resolveSpotify : resolveYouTube;
+    const result = await resolve(query, by, remaining, job.signal);
+    const queue = await music.attach(job, memberChannel, interaction.channel, valid);
+    job.signal.throwIfAborted();
+    if (!valid() || queue.destroyed) throw Error('The session changed.');
+    const info = queue.enqueue(result.tracks);
+    if (info.started) queue.playNext();
+    await music.writes.get(id);
+    job.signal.throwIfAborted();
+    const label = String(result.label).slice(0, 250);
+    const note = music.failed.has(id) ? ' Session storage is pending.' : '';
+    job.release();
+    await interaction.editReply('Added to queue: ' + info.addedCount + ' track(s) from ' + label + '.' + note);
+  } catch (error) {
+    if (error.name === 'AbortError' && job.signal.aborted) throw Error('Request cancelled.');
+    throw error;
+  } finally {
+    job.release();
   }
-
-  await interaction.deferReply();
-
-  const query = interaction.options.getString("query", true).trim();
-  const requestedBy = interaction.user.tag ?? interaction.user.username;
-
-  const remaining = existingQueue
-    ? Math.max(0, config.maxQueueSize - existingQueue.tracks.length)
-    : config.maxQueueSize;
-  if (remaining === 0) {
-    await interaction.editReply(
-      `Queue is full (maximum ${config.maxQueueSize} tracks).`
-    );
-    return;
-  }
-
-  const result = isSpotifyInput(query)
-    ? await resolveSpotify(query, requestedBy, remaining)
-    : await resolveYouTube(query, requestedBy, remaining);
-
-  const queue = music.getOrCreate(interaction.guildId, interaction.channel);
-  await queue.connect(memberChannel);
-
-  const info = queue.enqueue(result.tracks);
-  if (info.started) {
-    await queue.playNext();
-  }
-
-  if (info.addedCount === 1) {
-    const first = result.tracks[0];
-    const msg = info.started
-      ? `Playing **${first.title}** (${formatDuration(first.durationSec)}).`
-      : `Added to queue (#${info.position}): **${first.title}** (${formatDuration(first.durationSec)}).`;
-    await interaction.editReply(msg);
-    return;
-  }
-
-  const extra = info.truncated
-    ? ` (capped at queue limit of ${config.maxQueueSize})`
-    : "";
-  await interaction.editReply(
-    `Added **${info.addedCount} tracks** from **${result.label}** to the queue${extra}.`
-  );
-}
-
-function buildQueueEmbed(queue) {
-  const currentText = queue.current
-    ? `**${queue.current.title}** (${formatDuration(queue.current.durationSec)}) - requested by ${queue.current.requestedBy}`
-    : "Nothing is currently playing.";
-
-  const upcoming = queue.tracks.slice(0, 15);
-  const upcomingText =
-    upcoming.length > 0
-      ? upcoming
-          .map(
-            (t, idx) =>
-              `${idx + 1}. **${t.title}** (${formatDuration(t.durationSec)})`
-          )
-          .join("\n")
-      : "Queue is empty.";
-
-  const overflow =
-    queue.tracks.length > upcoming.length
-      ? `\n...and ${queue.tracks.length - upcoming.length} more.`
-      : "";
-
-  return new EmbedBuilder()
-    .setColor(0x5865f2)
-    .setTitle("SuperBot Queue")
-    .addFields(
-      { name: "Now playing", value: currentText },
-      { name: `Up next (${queue.tracks.length})`, value: `${upcomingText}${overflow}` },
-      { name: "Volume", value: `${queue.volume}%`, inline: true },
-      { name: "Loop", value: queue.loopMode, inline: true }
-    );
 }
 
 client.once(Events.ClientReady, (readyClient) => {
   console.log(
     `SuperBot online as ${readyClient.user.tag} in ${readyClient.guilds.cache.size} server(s).`
   );
+  music.recover(readyClient).catch(err => console.error('[recovery]', err.name));
 });
 
 client.on(Events.VoiceStateUpdate, (oldState, newState) => {
@@ -155,37 +108,55 @@ client.on(Events.VoiceStateUpdate, (oldState, newState) => {
   const queue = music.get(guild.id);
   if (!queue || !queue.voiceChannelId) return;
 
-  // Clear the queue if the bot is kicked or disconnected from voice.
+  // Retain the session if the bot disconnects from voice.
   if (
     newState.id === client.user?.id &&
     oldState.channelId &&
     !newState.channelId
   ) {
-    queue.destroy();
+    queue.destroy(true);
     return;
   }
 
   // Track the new channel when the bot is moved.
   if (newState.id === client.user?.id && newState.channelId) {
     queue.voiceChannelId = newState.channelId;
+    if (queue.current || queue.tracks.length) queue.persist();
   }
 
   const channel = guild.channels.cache.get(queue.voiceChannelId);
   if (!channel || !("members" in channel)) return;
 
   const humans = channel.members.filter((m) => !m.user.bot).size;
-  if (humans === 0) {
-    queue.scheduleIdleDisconnect("Voice channel is empty");
-  } else if (queue.current || queue.tracks.length > 0) {
-    queue.clearIdleTimer();
-  }
+  queue.setEmpty(humans === 0);
 });
 
 client.on(Events.InteractionCreate, async (interaction) => {
-  if (!interaction.isChatInputCommand() || !interaction.guildId) return;
+  if (!interaction.isChatInputCommand() || !interaction.guildId || music.closing) return;
 
   try {
-    const queue = music.get(interaction.guildId);
+    const id = interaction.guildId;
+    let queue = music.get(id);
+    if (!queue && interaction.commandName === 'queue' && music.saved.has(id)) {
+      const state = music.saved.get(id);
+      const page = queuePage(state, interaction.options.getInteger('page') ?? 1, formatDuration);
+      page.title += ' · Saved';
+      await interaction.reply({ embeds: [page] });
+      return;
+    }
+    if (!queue && interaction.commandName === 'resume' && music.saved.has(id)) {
+      const channel = interaction.member?.voice?.channel;
+      if (!channel || channel.id !== music.channel(id)) throw Error('Join the voice channel of the saved session first.');
+      const job = music.reserve(id, channel.id);
+      try {
+        await interaction.deferReply();
+        queue = await music.attach(job, channel, interaction.channel, () => interaction.member?.voice?.channelId === channel.id);
+        job.signal.throwIfAborted();
+        if (queue.paused && !queue.resume()) throw Error('Could not resume the session.');
+        await interaction.editReply('Session restored. Preparing audio.');
+        return;
+      } finally { job.release(); }
+    }
 
     switch (interaction.commandName) {
       case "play":
@@ -202,7 +173,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
           await replyEphemeral(interaction, err);
           return;
         }
-        queue.pause();
+        if (!queue.pause()) throw Error('The track is not ready or is already paused.');
         await interaction.reply("Playback paused.");
         return;
       }
@@ -217,7 +188,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
           await replyEphemeral(interaction, err);
           return;
         }
-        queue.resume();
+        if (!queue.resume()) throw Error('The track is not paused.');
         await interaction.reply("Playback resumed.");
         return;
       }
@@ -232,24 +203,24 @@ client.on(Events.InteractionCreate, async (interaction) => {
           await replyEphemeral(interaction, err);
           return;
         }
-        const skippedTitle = queue.current?.title ?? "track";
-        queue.skip();
+        const skippedTitle = String(queue.current?.title ?? 'track').slice(0, 250);
+        if (!queue.skip()) throw Error('Nothing to skip.');
         await interaction.reply(`Skipped **${skippedTitle}**.`);
         return;
       }
 
       case "stop": {
-        if (!queue) {
-          await replyEphemeral(interaction, "The bot is not in a voice channel.");
-          return;
+        const target = music.channel(id);
+        if (!target) throw Error('No active session or search.');
+        const orphan = !queue && !interaction.guild.channels.cache.has(target);
+        const admin = interaction.memberPermissions?.has(PermissionsBitField.Flags.ManageGuild);
+        if (interaction.member?.voice?.channelId !== target && !(orphan && admin)) {
+          throw Error('Join the voice channel for this session first.');
         }
-        const err = checkSameVoiceChannel(interaction, queue);
-        if (err) {
-          await replyEphemeral(interaction, err);
-          return;
-        }
-        queue.destroy();
-        await interaction.reply("Stopped playback and cleared the queue.");
+        const stopped = music.stop(id);
+        const results = await Promise.allSettled([stopped, interaction.deferReply()]);
+        for (const result of results) if (result.status === 'rejected') throw result.reason;
+        await interaction.editReply('Stopped playback and cleared the queue.');
         return;
       }
 
@@ -258,7 +229,8 @@ client.on(Events.InteractionCreate, async (interaction) => {
           await replyEphemeral(interaction, "The queue is empty.");
           return;
         }
-        await interaction.reply({ embeds: [buildQueueEmbed(queue)] });
+        const page = queuePage(queue, interaction.options.getInteger('page') ?? 1, formatDuration);
+        await interaction.reply({ embeds: [page] });
         return;
       }
 
@@ -268,8 +240,8 @@ client.on(Events.InteractionCreate, async (interaction) => {
           return;
         }
         const track = queue.current;
-        const status =
-          queue.player.state.status === AudioPlayerStatus.Paused ? "Paused" : "Playing";
+        const status = queue.paused ? 'Paused' :
+          queue.player.state.status === AudioPlayerStatus.Playing ? 'Playing' : 'Preparing';
         const embed = new EmbedBuilder()
           .setColor(track.source === "spotify" ? 0x1db954 : 0xff0000)
           .setTitle(status)
@@ -338,49 +310,14 @@ client.on(Events.InteractionCreate, async (interaction) => {
     }
   } catch (err) {
     console.error(`[cmd:${interaction.commandName}]`, err?.message ?? err);
-    const msg = err instanceof Error ? err.message : "An unexpected error occurred.";
+    const msg = err instanceof Error ? err.message.slice(0, 1800) : 'An unexpected error occurred.';
     await replyEphemeral(interaction, msg).catch(() => {});
   }
 });
 
-let healthServer = null;
-if (config.port > 0) {
-  healthServer = http.createServer((req, res) => {
-    if (req.url === "/health" || req.url === "/") {
-      const ready = client.isReady();
-      res.writeHead(ready ? 200 : 503, { "Content-Type": "application/json" });
-      res.end(
-        JSON.stringify({
-          status: ready ? "ok" : "starting",
-          guilds: client.guilds.cache.size,
-          activeVoices: [...music.queues.values()].filter(
-            (q) => q.connection?.state.status === VoiceConnectionStatus.Ready
-          ).length,
-          uptimeSec: Math.round(process.uptime()),
-        })
-      );
-      return;
-    }
-    res.writeHead(404);
-    res.end();
-  });
-  healthServer.listen(config.port, "0.0.0.0", () => {
-    console.log(`Health check listening on port ${config.port}.`);
-  });
-}
-
-function shutdown(signal) {
-  console.log(`Received ${signal}, shutting down SuperBot.`);
-  music.destroyAll();
-  healthServer?.close();
-  client.destroy();
-  process.exit(0);
-}
-
-process.on("SIGINT", () => shutdown("SIGINT"));
-process.on("SIGTERM", () => shutdown("SIGTERM"));
-
-client.login(config.discordToken).catch((err) => {
-  console.error("Failed to log in to Discord:", err?.message ?? err);
-  process.exit(1);
+process.once('SIGINT', () => shutdown());
+process.once('SIGTERM', () => shutdown());
+client.login(config.discordToken).catch(err => {
+  console.error('Discord login failed', err.name);
+  shutdown(1);
 });
