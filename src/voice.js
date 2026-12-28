@@ -41,7 +41,10 @@ export async function connectVoice(queue, channel) {
     connection.on(Status.Destroyed, () => queue.destroy(true));
     connection.subscribe(queue.player);
     await entersState(connection, Status.Ready, 15000);
-  } catch {
+  } catch (err) {
+    const status = queue.connection?.state?.status ?? 'none';
+    const detail = err?.code ?? err?.message ?? err?.name ?? 'unknown';
+    console.warn(`[voice] ${queue.guildId} connect failed (status=${status}): ${String(detail).slice(0, 200)}`);
     queue.destroy(true, { cancelJobs: false });
     throw Error('Could not join voice. Check the Connect and Speak permissions.');
   }

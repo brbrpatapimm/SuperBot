@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import path from 'node:path';
 import test from 'node:test';
 import { getYtDlpAsset, getYtDlpCachePath, parseSha256Sum } from '../src/yt-dlp.js';
-import { extractYouTubeVideoId } from '../src/youtube.js';
+import { extractFirstSearchVideo, extractYouTubeVideoId, parseYouTubeDurationText } from '../src/youtube.js';
 
 test('getYtDlpAsset maps supported platforms', () => {
   assert.equal(getYtDlpAsset('linux', 'x64'), 'yt-dlp_linux');
@@ -38,4 +38,38 @@ test('extractYouTubeVideoId handles single video URLs and skips playlists', () =
   assert.equal(extractYouTubeVideoId('https://www.youtube.com/watch?v=V9PVRfjEBTI&list=RDKhqNTjbQ71A&index=10'), null);
   assert.equal(extractYouTubeVideoId('https://www.youtube.com/playlist?list=PL1234567890'), null);
   assert.equal(extractYouTubeVideoId('not a url'), null);
+});
+
+test('parseYouTubeDurationText and extractFirstSearchVideo parse lightweight metadata', () => {
+  assert.equal(parseYouTubeDurationText('3:34'), 214);
+  assert.equal(parseYouTubeDurationText('1:02:03'), 3723);
+  assert.equal(parseYouTubeDurationText('Live'), 0);
+  const payload = JSON.stringify({
+    contents: {
+      twoColumnSearchResultsRenderer: {
+        primaryContents: {
+          sectionListRenderer: {
+            contents: [{
+              itemSectionRenderer: {
+                contents: [{
+                  videoRenderer: {
+                    videoId: 'dQw4w9WgXcQ',
+                    title: { runs: [{ text: 'Never Gonna Give You Up' }] },
+                    ownerText: { runs: [{ text: 'Rick Astley' }] },
+                    lengthText: { simpleText: '3:34' },
+                    thumbnail: { thumbnails: [{ url: 'https://i.ytimg.com/vi/dQw4w9WgXcQ/hqdefault.jpg' }] },
+                  },
+                }],
+              },
+            }],
+          },
+        },
+      },
+    },
+  });
+  const track = extractFirstSearchVideo(`<script>var ytInitialData = ${payload};</script>`, 'tester');
+  assert.equal(track.title, 'Never Gonna Give You Up');
+  assert.equal(track.artist, 'Rick Astley');
+  assert.equal(track.durationSec, 214);
+  assert.equal(track.url, 'https://www.youtube.com/watch?v=dQw4w9WgXcQ');
 });

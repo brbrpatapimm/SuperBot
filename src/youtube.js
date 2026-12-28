@@ -14,6 +14,10 @@ const YOUTUBE_HOSTS = new Set([
   "music.youtube.com",
   "youtu.be",
 ]);
+const YOUTUBE_FETCH_HEADERS = {
+  "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+  "Accept-Language": "en-US,en;q=0.9",
+};
 
 let cachedFfmpegPath = null;
 export const searches = new Slots(config.maxSearches);
@@ -105,10 +109,10 @@ async function runYtDlpJson(args, signal) {
     // Metadata lookups skip --js-runtimes so low-CPU hosts avoid spawning Node for player JS solving.
     const { stdout } = await execute(
       ytDlp.path,
-      ['--ignore-config', '--no-warnings', '--force-ipv4', '--socket-timeout', '15', '--retries', '1', ...args],
+      ['--ignore-config', '--no-warnings', '--force-ipv4', '--socket-timeout', '12', '--retries', '1', ...args],
       {
         signal,
-        timeout: 55_000,
+        timeout: 30_000,
         maxBuffer: 4 * 1024 * 1024,
         windowsHide: true,
         killSignal: 'SIGKILL',
@@ -175,6 +179,83 @@ function normalizeYouTubeEntry(entry, requestedBy) {
   };
 }
 
+function fetchSignal(signal, ms) {
+  const limit = AbortSignal.timeout(ms);
+  return signal ? AbortSignal.any([signal, limit]) : limit;
+}
+
+export function parseYouTubeDurationText(text) {
+  if (typeof text !== "string") return 0;
+  const parts = text.trim().split(":").map(Number);
+  if (!parts.length || parts.some(n => !Number.isInteger(n) || n < 0)) return 0;
+  return parts.reduce((total, value) => total * 60 + value, 0);
+}
+
+export function extractFirstSearchVideo(html, requestedBy) {
+  const marker = "var ytInitialData = ";
+  const start = html.indexOf(marker);
+  if (start === -1) return null;
+  const jsonStart = start + marker.length;
+  const end = html.indexOf(";</script>", jsonStart);
+  if (end === -1) return null;
+  let data;
+  try {
+    data = JSON.parse(html.slice(jsonStart, end));
+  } catch {
+    return null;
+  }
+  const contents = data?.contents?.twoColumnSearchResultsRenderer?.primaryContents?.sectionListRenderer?.contents;
+  if (!Array.isArray(contents)) return null;
+  for (const section of contents) {
+    const items = section?.itemSectionRenderer?.contents;
+    if (!Array.isArray(items)) continue;
+    for (const item of items) {
+      const video = item?.videoRenderer;
+      if (!video?.videoId || !/^[A-Za-z0-9_-]{11}$/.test(video.videoId)) continue;
+      const title = Array.isArray(video.title?.runs)
+        ? video.title.runs.map(r => r?.text ?? "").join("").trim()
+        : "";
+      if (!title) continue;
+      const artist = video.ownerText?.runs?.[0]?.text ?? video.longBylineText?.runs?.[0]?.text ?? "YouTube";
+      const thumbs = video.thumbnail?.thumbnails;
+      const thumbnail = Array.isArray(thumbs) && thumbs.length > 0 ? thumbs[thumbs.length - 1]?.url ?? null : null;
+      return normalizeYouTubeEntry({
+        id: video.videoId,
+        title,
+        uploader: artist,
+        duration: parseYouTubeDurationText(video.lengthText?.simpleText),
+        url: `https://www.youtube.com/watch?v=${video.videoId}`,
+        thumbnail,
+      }, requestedBy);
+    }
+  }
+  return null;
+}
+
+async function fetchYouTubeOEmbed(videoId, requestedBy, signal) {
+  const watchUrl = `https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}`;
+  const endpoint = `https://www.youtube.com/oembed?url=${encodeURIComponent(watchUrl)}&format=json`;
+  const res = await fetch(endpoint, { headers: YOUTUBE_FETCH_HEADERS, signal: fetchSignal(signal, 4000) });
+  if (!res.ok) return null;
+  const data = await res.json();
+  return normalizeYouTubeEntry({
+    id: videoId,
+    title: data?.title,
+    uploader: data?.author_name,
+    duration: 0,
+    url: watchUrl,
+    thumbnail: data?.thumbnail_url ?? null,
+  }, requestedBy);
+}
+
+async function fetchYouTubeSearch(query, requestedBy, signal) {
+  const endpoint = `https://www.youtube.com/results?search_query=${encodeURIComponent(query)}&sp=EgIQAQ%3D%3D`;
+  const res = await fetch(endpoint, { headers: YOUTUBE_FETCH_HEADERS, signal: fetchSignal(signal, 5000) });
+  if (!res.ok) return null;
+  const html = await res.text();
+  return extractFirstSearchVideo(html, requestedBy);
+}
+
 export async function resolveYouTube(input, requestedBy, maxTracks = config.maxQueueSize, signal) {
   const trimmed = input.trim();
   if (!trimmed) {
@@ -190,7 +271,16 @@ export async function resolveYouTube(input, requestedBy, maxTracks = config.maxQ
   const videoId = isUrl ? extractYouTubeVideoId(trimmed) : null;
 
   if (videoId) {
-    // Use flat search first so single video URLs avoid downloading full player JS for metadata.
+    // Try oEmbed first so single video URLs avoid spawning Python/yt-dlp on low-CPU hosts.
+    try {
+      const normalized = await fetchYouTubeOEmbed(videoId, requestedBy, signal);
+      if (normalized) {
+        return { label: normalized.title, tracks: [normalized] };
+      }
+    } catch {
+      signal?.throwIfAborted();
+    }
+    // Fall back to flat yt-dlp search before invoking full URL extraction.
     try {
       const searchData = await runYtDlpJson([
         "--dump-single-json",
@@ -209,6 +299,15 @@ export async function resolveYouTube(input, requestedBy, maxTracks = config.maxQ
     } catch (err) {
       signal?.throwIfAborted();
       if (err.code === 'YT_DLP_UNAVAILABLE') throw err;
+    }
+  } else if (!isUrl) {
+    try {
+      const normalized = await fetchYouTubeSearch(trimmed, requestedBy, signal);
+      if (normalized) {
+        return { label: normalized.title, tracks: [normalized] };
+      }
+    } catch {
+      signal?.throwIfAborted();
     }
   }
 

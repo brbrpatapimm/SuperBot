@@ -14,7 +14,7 @@ import {
 import { config, validateBotConfig } from "./config.js";
 import { formatDuration } from './player.js';
 import { isSpotifyInput, resolveSpotify } from "./spotify.js";
-import { resolveYouTube } from "./youtube.js";
+import { isYouTubeUrl, looksLikeUrl, resolveYouTube } from "./youtube.js";
 
 validateBotConfig();
 
@@ -75,9 +75,27 @@ async function handlePlay(interaction) {
     const count = music.get(id)?.tracks.length ?? music.saved.get(id)?.tracks.length ?? 0;
     const remaining = config.maxQueueSize - count;
     if (remaining <= 0) throw Error('Queue full. Use /resume or /stop.');
-    const resolve = isSpotifyInput(query) ? resolveSpotify : resolveYouTube;
-    const result = await resolve(query, by, remaining, job.signal);
-    const queue = await music.attach(job, memberChannel, interaction.channel, valid);
+    const isSpotify = isSpotifyInput(query);
+    if (looksLikeUrl(query) && !isSpotify && !isYouTubeUrl(query)) {
+      throw new Error('Unsupported URL. Use a YouTube or Spotify link.');
+    }
+    const resolve = isSpotify ? resolveSpotify : resolveYouTube;
+    const hadQueue = Boolean(music.get(id));
+    // Resolve metadata and join voice in parallel so /play clears Discord's thinking state faster.
+    const [resolveOutcome, attachOutcome] = await Promise.allSettled([
+      resolve(query, by, remaining, job.signal),
+      music.attach(job, memberChannel, interaction.channel, valid),
+    ]);
+    if (resolveOutcome.status === 'rejected') {
+      if (attachOutcome.status === 'fulfilled') {
+        const q = attachOutcome.value;
+        if (!hadQueue && !q.current && !q.tracks.length) q.destroy(true, { cancelJobs: false });
+      }
+      throw resolveOutcome.reason;
+    }
+    if (attachOutcome.status === 'rejected') throw attachOutcome.reason;
+    const result = resolveOutcome.value;
+    const queue = attachOutcome.value;
     job.signal.throwIfAborted();
     if (!valid() || queue.destroyed) throw Error('The session changed.');
     const info = queue.enqueue(result.tracks);

@@ -2,12 +2,19 @@ import http from 'node:http';
 import { setTimeout as wait } from 'node:timers/promises';
 import { config } from './config.js';
 import { checkAudio, streams, searches } from './youtube.js';
+import { resolveYtDlp } from './yt-dlp.js';
 
 export function monitor(client, music) {
   let audio = false;
   const probe = async () => { audio = await checkAudio(); };
-  void probe();
-  const checks = setInterval(probe, 60000);
+  // Skip periodic yt-dlp --version subprocess spawns when no HTTP health endpoint is enabled.
+  let checks = null;
+  if (config.port) {
+    void probe();
+    checks = setInterval(probe, 300_000);
+  } else {
+    void resolveYtDlp().catch(() => {});
+  }
   const checkpoint = setInterval(() => music.checkpoint(), 15000);
   const server = http.createServer((req, res) => {
     const pathname = new URL(req.url ?? '/', 'http://localhost').pathname;
@@ -35,7 +42,7 @@ export function monitor(client, music) {
     if (music.closing) return;
     process.exitCode = code;
     const limit = setTimeout(() => process.exit(1), 15000);
-    clearInterval(checks);
+    if (checks) clearInterval(checks);
     clearInterval(checkpoint);
     if (server.listening) {
       server.close();
