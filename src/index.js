@@ -1,11 +1,14 @@
-import { AudioPlayerStatus } from '@discordjs/voice';
 import { monitor } from './health.js';
 import { MusicManager } from './manager.js';
 import { openStore } from './storage.js';
 import { queuePage } from './queue-page.js';
+import { handleComponentInteraction } from './interactions.js';
+import { buildHelpPayload, buildNowPlayingPayload, buildQueueComponents } from './ui.js';
 import {
+  ActionRowBuilder,
+  ButtonBuilder,
+  ButtonStyle,
   Client,
-  EmbedBuilder,
   Events,
   GatewayIntentBits,
   MessageFlags,
@@ -42,6 +45,15 @@ function checkSameVoiceChannel(interaction, queue) {
     return "Join the same voice channel as the bot.";
   }
   return null;
+}
+
+function queueShortcutRow(count) {
+  return new ActionRowBuilder().addComponents(
+    new ButtonBuilder()
+      .setCustomId("sb:queue")
+      .setLabel(count > 0 ? `Queue (${count})` : "Queue")
+      .setStyle(ButtonStyle.Secondary)
+  );
 }
 
 async function handlePlay(interaction) {
@@ -114,18 +126,23 @@ async function handlePlay(interaction) {
     job.release();
     const first = result.tracks[0];
     const pausedNote = queue.paused ? ' Session is paused — use `/resume` to play.' : '';
-    let reply;
     if (info.addedCount === 1 && first) {
       const title = String(first.title).slice(0, 250);
       const dur = formatDuration(first.durationSec);
-      reply = !queue.paused && info.started
-        ? `Playing **${title}** (${dur}).`
-        : `Added to queue (#${info.position}): **${title}** (${dur}).${pausedNote}`;
+      const starting = !queue.paused && info.started;
+      const content = starting
+        ? `Starting **${title}** (${dur})${note}`
+        : `Queued **#${info.position}** · **${title}** (${dur})${pausedNote}${note}`;
+      await interaction.editReply(
+        starting ? { content } : { content, components: [queueShortcutRow(queue.tracks.length)] }
+      );
     } else {
       const extra = info.truncated ? ` (capped at ${config.maxQueueSize})` : '';
-      reply = `Added **${info.addedCount} tracks** from **${label}** to the queue${extra}.${pausedNote}`;
+      await interaction.editReply({
+        content: `Added **${info.addedCount} tracks** from **${label}** to the queue${extra}.${pausedNote}${note}`,
+        components: [queueShortcutRow(queue.tracks.length)],
+      });
     }
-    await interaction.editReply(reply + note);
   } catch (error) {
     if (error.name === 'AbortError' && job.signal.aborted) throw Error('Request cancelled.');
     throw error;
@@ -170,16 +187,24 @@ client.on(Events.VoiceStateUpdate, (oldState, newState) => {
 });
 
 client.on(Events.InteractionCreate, async (interaction) => {
-  if (!interaction.isChatInputCommand() || !interaction.guildId || music.closing) return;
+  if (!interaction.guildId || music.closing) return;
+  if (!interaction.isChatInputCommand()) {
+    await handleComponentInteraction(interaction, music);
+    return;
+  }
 
   try {
     const id = interaction.guildId;
     let queue = music.get(id);
     if (!queue && interaction.commandName === 'queue' && music.saved.has(id)) {
       const state = music.saved.get(id);
-      const page = queuePage(state, interaction.options.getInteger('page') ?? 1, formatDuration);
+      const requestedPage = interaction.options.getInteger('page') ?? 1;
+      const page = queuePage(state, requestedPage, formatDuration);
       page.title += ' · Saved';
-      await interaction.reply({ embeds: [page] });
+      await interaction.reply({
+        embeds: [page],
+        components: buildQueueComponents(state, requestedPage, { saved: true }),
+      });
       return;
     }
     if (!queue && interaction.commandName === 'resume' && music.saved.has(id)) {
@@ -267,8 +292,12 @@ client.on(Events.InteractionCreate, async (interaction) => {
           await replyEphemeral(interaction, "The queue is empty.");
           return;
         }
-        const page = queuePage(queue, interaction.options.getInteger('page') ?? 1, formatDuration);
-        await interaction.reply({ embeds: [page] });
+        const requestedPage = interaction.options.getInteger('page') ?? 1;
+        const page = queuePage(queue, requestedPage, formatDuration);
+        await interaction.reply({
+          embeds: [page],
+          components: buildQueueComponents(queue, requestedPage),
+        });
         return;
       }
 
@@ -277,22 +306,9 @@ client.on(Events.InteractionCreate, async (interaction) => {
           await replyEphemeral(interaction, "Nothing is currently playing.");
           return;
         }
-        const track = queue.current;
-        const status = queue.paused ? 'Paused' :
-          queue.player.state.status === AudioPlayerStatus.Playing ? 'Playing' : 'Preparing';
-        const embed = new EmbedBuilder()
-          .setColor(track.source === "spotify" ? 0x1db954 : 0xff0000)
-          .setTitle(status)
-          .setDescription(
-            track.displayUrl ? `[${track.title}](${track.displayUrl})` : track.title
-          )
-          .addFields(
-            { name: "Artist / Channel", value: track.artist || "-", inline: true },
-            { name: "Duration", value: formatDuration(track.durationSec), inline: true },
-            { name: "Volume / Loop", value: `${queue.volume}% / ${queue.loopMode}`, inline: true }
-          );
-        if (track.thumbnail) embed.setThumbnail(track.thumbnail);
-        await interaction.reply({ embeds: [embed] });
+        await interaction.reply(
+          buildNowPlayingPayload(queue, { state: queue.panelState(), formatDuration })
+        );
         return;
       }
 
@@ -341,6 +357,14 @@ client.on(Events.InteractionCreate, async (interaction) => {
         }
         const count = queue.shuffle();
         await interaction.reply(`Shuffled **${count} tracks** in the queue.`);
+        return;
+      }
+
+      case "help": {
+        await interaction.reply({
+          ...buildHelpPayload("overview"),
+          flags: MessageFlags.Ephemeral,
+        });
         return;
       }
 

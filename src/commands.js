@@ -57,4 +57,7 @@ export const commandDefinitions = [
   new SlashCommandBuilder()
     .setName("shuffle")
     .setDescription("Shuffle queued tracks"),
+  new SlashCommandBuilder()
+    .setName("help")
+    .setDescription("Show available commands and player controls"),
 ].map((cmd) => cmd.toJSON());

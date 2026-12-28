@@ -5,7 +5,7 @@ import {
   createAudioPlayer,
   createAudioResource,
 } from "@discordjs/voice";
-import { EmbedBuilder } from "discord.js";
+import { buildNowPlayingPayload } from "./ui.js";
 import { config } from "./config.js";
 import { invalidateDirectAudioUrl, resolveYouTube, spawnAudioPipeline } from './youtube.js';
 import { connectVoice } from './voice.js';
@@ -48,6 +48,9 @@ export class GuildQueue {
     this.offset = 0;
     this.paused = false;
     this.attempt = null;
+    this.nowPlayingMessage = null;
+    this.panelTimer = null;
+    this.lastTrack = null;
     this.player.on(AudioPlayerStatus.Idle, old => {
       if (old?.resource && old.resource === this.activeResource) this.finish('end');
     });
@@ -75,11 +78,68 @@ export class GuildQueue {
   }
 
   safeSend(payload) {
-    if (!this.textChannel || this.destroyed) return;
+    if (!this.textChannel || this.destroyed) return null;
     const message = typeof payload === "string" ? { content: payload } : payload;
     if (typeof this.textChannel.send === 'function') {
-      this.textChannel.send({ ...message, allowedMentions: { parse: [] } }).catch(() => {});
+      return Promise.resolve(
+        this.textChannel.send({ ...message, allowedMentions: { parse: [] } })
+      ).catch(() => null);
     }
+    return null;
+  }
+
+  clearPanelTimer() {
+    if (this.panelTimer) {
+      clearInterval(this.panelTimer);
+      this.panelTimer = null;
+    }
+  }
+
+  startPanelTimer() {
+    this.clearPanelTimer();
+    if (!this.nowPlayingMessage || this.destroyed || this.paused) return;
+    this.panelTimer = setInterval(() => {
+      if (this.destroyed || this.paused || !this.current || !this.nowPlayingMessage) {
+        this.clearPanelTimer();
+        return;
+      }
+      void this.refreshPanel();
+    }, 20_000);
+    this.panelTimer.unref?.();
+  }
+
+  panelState() {
+    if (this.destroyed) return 'stopped';
+    if (!this.current) return 'ended';
+    if (this.paused) return 'paused';
+    return this.player.state.status === AudioPlayerStatus.Playing ? 'playing' : 'preparing';
+  }
+
+  refreshPanel({ state, trackOverride } = {}) {
+    const msg = this.nowPlayingMessage;
+    if (!msg || typeof msg.edit !== 'function') return null;
+    const payload = buildNowPlayingPayload(this, {
+      state: state ?? this.panelState(),
+      formatDuration,
+      trackOverride: trackOverride ?? this.current ?? this.lastTrack,
+    });
+    return Promise.resolve(msg.edit({ ...payload, allowedMentions: { parse: [] } })).catch(() => {
+      if (this.nowPlayingMessage === msg) {
+        this.nowPlayingMessage = null;
+        this.clearPanelTimer();
+      }
+      return null;
+    });
+  }
+
+  retirePanel(state = 'ended') {
+    const msg = this.nowPlayingMessage;
+    const track = this.current ?? this.lastTrack;
+    this.nowPlayingMessage = null;
+    this.clearPanelTimer();
+    if (!msg || typeof msg.edit !== 'function' || !track) return;
+    const payload = buildNowPlayingPayload(this, { state, formatDuration, trackOverride: track });
+    void Promise.resolve(msg.edit({ ...payload, allowedMentions: { parse: [] } })).catch(() => {});
   }
 
   connect(channel) { return connectVoice(this, channel); }
@@ -143,6 +203,7 @@ export class GuildQueue {
     this.persist();
 
     const shouldStart = !this.current && this.player.state.status === AudioPlayerStatus.Idle;
+    if (!shouldStart) void this.refreshPanel();
     return {
       addedCount: added.length,
       truncated: newTracks.length > added.length,
@@ -159,6 +220,8 @@ export class GuildQueue {
       this.retryDirectFallback(this.attempt);
       return;
     }
+    this.lastTrack = track;
+    this.retirePanel('ended');
     this.cleanupActiveStream();
     this.current = null;
     this.offset = 0;
@@ -305,19 +368,31 @@ export class GuildQueue {
 
   announce(track) {
     try {
-      const embed = new EmbedBuilder()
-        .setColor(track.source === "spotify" ? 0x1db954 : 0xff0000)
-        .setTitle("Now playing")
-        .setDescription(
-          track.displayUrl ? `[${track.title}](${track.displayUrl})` : track.title
-        )
-        .addFields(
-          { name: "Artist / Channel", value: track.artist || "-", inline: true },
-          { name: "Duration", value: formatDuration(track.durationSec), inline: true },
-          { name: "Requested by", value: track.requestedBy || "-", inline: true }
-        );
-      if (track.thumbnail) embed.setThumbnail(track.thumbnail);
-      this.safeSend({ embeds: [embed] });
+      if (!track) return;
+      this.lastTrack = track;
+      this.retirePanel('ended');
+      const payload = buildNowPlayingPayload(this, {
+        state: this.paused ? 'paused' : 'playing',
+        formatDuration,
+        trackOverride: track,
+      });
+      const sent = this.safeSend(payload);
+      if (sent?.then) {
+        void sent.then(msg => {
+          if (!msg || typeof msg.edit !== 'function') return;
+          if (this.destroyed || this.current !== track) {
+            const retired = buildNowPlayingPayload(this, {
+              state: this.destroyed ? 'stopped' : 'ended',
+              formatDuration,
+              trackOverride: track,
+            });
+            void Promise.resolve(msg.edit({ ...retired, allowedMentions: { parse: [] } })).catch(() => {});
+            return;
+          }
+          this.nowPlayingMessage = msg;
+          this.startPanelTimer();
+        });
+      }
     } catch {
       this.safeSend('Playback started.');
     }
@@ -326,7 +401,9 @@ export class GuildQueue {
   pause() {
     if (this.paused || !this.player.pause(true)) return false;
     this.paused = true;
+    this.clearPanelTimer();
     this.persist();
+    void this.refreshPanel({ state: 'paused' });
     return true;
   }
 
@@ -335,7 +412,11 @@ export class GuildQueue {
     if (this.attempt && !this.player.unpause()) return false;
     this.paused = false;
     if (!this.attempt) this.playNext();
-    else this.persist();
+    else {
+      this.persist();
+      this.startPanelTimer();
+      void this.refreshPanel({ state: 'playing' });
+    }
     return true;
   }
 
@@ -351,6 +432,7 @@ export class GuildQueue {
     this.volume = clamped;
     this.activeResource?.volume?.setVolumeLogarithmic(clamped / 100);
     this.persist();
+    void this.refreshPanel();
     return clamped;
   }
 
@@ -360,6 +442,7 @@ export class GuildQueue {
     }
     this.loopMode = mode;
     this.persist();
+    void this.refreshPanel();
     return mode;
   }
 
@@ -369,6 +452,7 @@ export class GuildQueue {
       [this.tracks[i], this.tracks[j]] = [this.tracks[j], this.tracks[i]];
     }
     this.persist();
+    void this.refreshPanel();
     return this.tracks.length;
   }
 
@@ -379,6 +463,7 @@ export class GuildQueue {
     clearTimeout(this.emptyTimer);
     if (cancelJobs) this.manager.jobs.cancel(this.guildId);
     this.destroyed = true;
+    this.retirePanel('stopped');
     this.clearIdleTimer();
     this.cleanupActiveStream();
     this.tracks = [];
