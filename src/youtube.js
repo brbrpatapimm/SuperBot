@@ -29,6 +29,27 @@ export function isYouTubeUrl(input) {
   }
 }
 
+export function extractYouTubeVideoId(input) {
+  if (!isYouTubeUrl(input)) return null;
+  try {
+    const parsed = new URL(input.trim());
+    if (parsed.searchParams.has("list")) return null;
+    const host = parsed.hostname.toLowerCase();
+    let candidate = null;
+    if (host === "youtu.be") {
+      candidate = parsed.pathname.split("/").filter(Boolean)[0] ?? null;
+    } else if (parsed.pathname === "/watch") {
+      candidate = parsed.searchParams.get("v");
+    } else {
+      const match = parsed.pathname.match(/^\/(?:shorts|live|embed)\/([A-Za-z0-9_-]{11})(?:\/|$)/);
+      candidate = match?.[1] ?? null;
+    }
+    return candidate && /^[A-Za-z0-9_-]{11}$/.test(candidate) ? candidate : null;
+  } catch {
+    return null;
+  }
+}
+
 export function looksLikeUrl(input) {
   return /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(input.trim());
 }
@@ -68,6 +89,7 @@ export async function resolveFfmpegPath() {
 async function runYtDlpJson(args, signal) {
   signal?.throwIfAborted();
   const release = searches.take();
+  const startedAt = Date.now();
   try {
     let ytDlp;
     try {
@@ -80,16 +102,28 @@ async function runYtDlpJson(args, signal) {
       unavailable.code = 'YT_DLP_UNAVAILABLE';
       throw unavailable;
     }
-    const { stdout } = await execute(ytDlp.path, ['--ignore-config', ...ytDlp.args, ...args], {
-      signal, timeout: 35_000, maxBuffer: 4 * 1024 * 1024, windowsHide: true, killSignal: 'SIGKILL'
-    });
+    // Metadata lookups skip --js-runtimes so low-CPU hosts avoid spawning Node for player JS solving.
+    const { stdout } = await execute(
+      ytDlp.path,
+      ['--ignore-config', '--no-warnings', '--force-ipv4', '--socket-timeout', '15', '--retries', '1', ...args],
+      {
+        signal,
+        timeout: 55_000,
+        maxBuffer: 4 * 1024 * 1024,
+        windowsHide: true,
+        killSignal: 'SIGKILL',
+      }
+    );
     return JSON.parse(stdout);
   } catch (err) {
     signal?.throwIfAborted();
     if (err.code === 'YT_DLP_UNAVAILABLE') throw err;
     if (err.code === 'ENOENT') resetYtDlpCache();
+    const elapsed = ((Date.now() - startedAt) / 1000).toFixed(1);
     const stderrLine = String(err.stderr ?? '').trim().split(/\r?\n/).filter(Boolean).pop();
-    const detail = stderrLine || err.message || err.code;
+    const detail = err.killed
+      ? `timed out after ${elapsed}s${stderrLine ? `: ${stderrLine}` : ''}`
+      : (stderrLine || err.message || err.code);
     if (detail) console.warn('[yt-dlp] metadata error: ' + String(detail).slice(0, 300));
     if (err.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') throw Error('Track metadata exceeded the size limit.');
     if (err.killed) throw Error('The search timed out.');
@@ -153,12 +187,38 @@ export async function resolveYouTube(input, requestedBy, maxTracks = config.maxQ
   }
 
   const limit = Math.max(1, Math.min(maxTracks, config.maxQueueSize));
+  const videoId = isUrl ? extractYouTubeVideoId(trimmed) : null;
+
+  if (videoId) {
+    // Use flat search first so single video URLs avoid downloading full player JS for metadata.
+    try {
+      const searchData = await runYtDlpJson([
+        "--dump-single-json",
+        "--flat-playlist",
+        "--playlist-end",
+        "1",
+        "--",
+        `ytsearch1:${videoId}`,
+      ], signal);
+      const match = (Array.isArray(searchData?.entries) ? searchData.entries : [searchData])
+        .find(entry => entry?.id === videoId || extractYouTubeVideoId(entry?.webpage_url ?? entry?.url ?? "") === videoId);
+      const normalized = normalizeYouTubeEntry(match, requestedBy);
+      if (normalized) {
+        return { label: normalized.title, tracks: [normalized] };
+      }
+    } catch (err) {
+      signal?.throwIfAborted();
+      if (err.code === 'YT_DLP_UNAVAILABLE') throw err;
+    }
+  }
+
   const target = isUrl ? trimmed : `ytsearch1:${trimmed}`;
 
   const data = await runYtDlpJson([
     "--dump-single-json",
-    "--no-warnings",
     "--flat-playlist",
+    "--skip-download",
+    "--no-check-formats",
     "--playlist-end",
     String(limit),
     "--",

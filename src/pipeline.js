@@ -8,7 +8,7 @@ function appendTail(prev, chunk) {
 
 export function openPipeline(source, decoder, url, slots, {
   signal, offset = 0, paused = () => false, fail = () => {},
-  launch = spawn, startup = 30000, stall = 20000, interval = 1000,
+  launch = spawn, startup = 60000, stall = 20000, interval = 1000,
   sourceArgs = [],
   onLog = message => console.warn(message)
 } = {}) {
@@ -88,7 +88,7 @@ export function openPipeline(source, decoder, url, slots, {
 
   try {
     stream.on('error', failed);
-    input = child(source, ['--ignore-config', ...sourceArgs, '-f', 'bestaudio/best', '--no-playlist', '--no-warnings', '-o', '-', '--', url], 'ignore', 'yt-dlp');
+    input = child(source, ['--ignore-config', '--force-ipv4', '--socket-timeout', '20', ...sourceArgs, '-f', 'bestaudio/best', '--no-playlist', '--no-warnings', '-o', '-', '--', url], 'ignore', 'yt-dlp');
     const seek = offset > 0 ? ['-ss', String(Math.floor(offset))] : [];
     output = child(decoder, ['-loglevel', 'error', '-i', 'pipe:0', ...seek, '-vn', '-f', 's16le', '-ar', '48000', '-ac', '2', 'pipe:1'], 'pipe', 'ffmpeg');
     signal?.addEventListener('abort', cleanup, { once: true });
