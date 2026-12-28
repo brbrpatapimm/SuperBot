@@ -57,12 +57,12 @@ export class GuildQueue {
 
     this.player.on("error", (err) => {
       console.error(`[player:${this.guildId}] error: ${err.message}`);
-      this.safeSend(`Gagal memutar lagu: ${err.message}`);
+      this.safeSend(`Playback failed: ${err.message}`);
       if (!this.destroyed && !this.isTransitioning) {
         this.consecutiveFailures += 1;
         this.cleanupActiveStream();
         if (this.consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
-          this.safeSend("Terlalu banyak lagu gagal diputar berurutan. Pemutaran dihentikan.");
+          this.safeSend("Too many consecutive playback failures. Stopping playback.");
           this.destroy();
           return;
         }
@@ -129,7 +129,7 @@ export class GuildQueue {
       await entersState(connection, VoiceConnectionStatus.Ready, 15_000);
     } catch {
       this.destroy();
-      throw new Error("Gagal terhubung ke ruang suara. Periksa izin Connect dan Speak bot.");
+      throw new Error("Failed to join the voice channel. Check the bot's Connect and Speak permissions.");
     }
   }
 
@@ -149,11 +149,11 @@ export class GuildQueue {
     }
   }
 
-  scheduleIdleDisconnect(reason = "Antrean kosong") {
+  scheduleIdleDisconnect(reason = "Queue is empty") {
     this.clearIdleTimer();
     this.idleTimer = setTimeout(() => {
       if (this.destroyed) return;
-      this.safeSend(`${reason}. Bot keluar dari ruang suara.`);
+      this.safeSend(`${reason}. Leaving the voice channel.`);
       this.destroy();
     }, config.idleDisconnectMs);
     this.idleTimer.unref();
@@ -163,7 +163,7 @@ export class GuildQueue {
     this.clearIdleTimer();
     const available = Math.max(0, config.maxQueueSize - this.tracks.length);
     if (available === 0) {
-      throw new Error(`Antrean penuh (maksimal ${config.maxQueueSize} lagu).`);
+      throw new Error(`Queue is full (maximum ${config.maxQueueSize} tracks).`);
     }
     const added = newTracks.slice(0, available);
     this.tracks.push(...added);
@@ -211,7 +211,7 @@ export class GuildQueue {
     if (this.tracks.length === 0) {
       this.current = null;
       this.cleanupActiveStream();
-      this.scheduleIdleDisconnect("Antrean selesai");
+      this.scheduleIdleDisconnect("Queue finished");
       return;
     }
 
@@ -227,12 +227,12 @@ export class GuildQueue {
     this.current = track;
 
     try {
-      // Lazy resolve untuk lagu Spotify agar playlist tidak membebani YouTube sekaligus
+      // Resolve Spotify tracks lazily so loading a playlist does not burst YouTube requests.
       if (!track.url && track.source === "spotify" && track.query) {
         const resolved = await resolveYouTube(track.query, track.requestedBy, 1);
         const match = resolved.tracks[0];
         if (!match?.url) {
-          throw new Error(`Tidak menemukan audio YouTube untuk "${track.title}".`);
+          throw new Error(`Could not find YouTube audio for "${track.title}".`);
         }
         track.url = match.url;
         if (!track.durationSec) track.durationSec = match.durationSec;
@@ -240,7 +240,7 @@ export class GuildQueue {
       }
 
       if (this.destroyed) return;
-      if (!track.url) throw new Error(`URL audio kosong untuk "${track.title}".`);
+      if (!track.url) throw new Error(`Missing audio URL for "${track.title}".`);
 
       const { stream, cleanup } = await spawnAudioPipeline(track.url);
       if (this.destroyed) {
@@ -261,26 +261,26 @@ export class GuildQueue {
 
       const embed = new EmbedBuilder()
         .setColor(track.source === "spotify" ? 0x1db954 : 0xff0000)
-        .setTitle("Sedang memutar")
+        .setTitle("Now playing")
         .setDescription(
           track.displayUrl ? `[${track.title}](${track.displayUrl})` : track.title
         )
         .addFields(
-          { name: "Artis/Channel", value: track.artist || "-", inline: true },
-          { name: "Durasi", value: formatDuration(track.durationSec), inline: true },
-          { name: "Diminta oleh", value: track.requestedBy || "-", inline: true }
+          { name: "Artist / Channel", value: track.artist || "-", inline: true },
+          { name: "Duration", value: formatDuration(track.durationSec), inline: true },
+          { name: "Requested by", value: track.requestedBy || "-", inline: true }
         );
       if (track.thumbnail) embed.setThumbnail(track.thumbnail);
       this.safeSend({ embeds: [embed] });
     } catch (err) {
       this.cleanupActiveStream();
       this.consecutiveFailures += 1;
-      this.safeSend(`Gagal memutar **${track.title}**: ${err.message}`);
+      this.safeSend(`Failed to play **${track.title}**: ${err.message}`);
       this.current = null;
       this.isTransitioning = false;
 
       if (this.consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
-        this.safeSend("Terlalu banyak kegagalan berurutan. Pemutaran dihentikan.");
+        this.safeSend("Too many consecutive failures. Stopping playback.");
         this.destroy();
         return;
       }
@@ -317,7 +317,7 @@ export class GuildQueue {
 
   setLoopMode(mode) {
     if (!["off", "track", "queue"].includes(mode)) {
-      throw new Error("Mode loop harus off, track, atau queue.");
+      throw new Error("Loop mode must be off, track, or queue.");
     }
     this.loopMode = mode;
     return mode;

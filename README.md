@@ -1,57 +1,81 @@
 # SuperBot
 
-Bot musik Discord ringan berbasis **Node.js (`discord.js` v14 + `@discordjs/voice` dengan DAVE)**, **`yt-dlp`**, **`FFmpeg`**, dan **Spotify Web API**. Tanpa server Lavalink sehingga hemat RAM dan cocok untuk hosting gratis.
+SuperBot plays YouTube audio and Spotify track, album, or playlist links inside Discord voice channels without a separate Lavalink server. It runs on Node.js with `yt-dlp` and FFmpeg.
 
-## Fitur
+## Quick Start
 
-- `/play <query>`: cari judul lagu, putar link/playlist YouTube, atau baca track/album/playlist Spotify (metadata Spotify dicocokkan ke audio YouTube secara lazy saat akan diputar).
-- `/pause`, `/resume`, `/skip`, `/stop`: kendali pemutaran dan pembersihan antrean.
-- `/queue`, `/nowplaying`: lihat antrean dan lagu aktif.
-- `/volume <1-150>`, `/loop <off|track|queue>`, `/shuffle`: atur volume, mode ulang, dan acak antrean.
-- Otomatis keluar saat ruang suara kosong atau antrean selesai (`IDLE_DISCONNECT_MS`).
-- Endpoint health check opsional aktif otomatis jika environment `PORT` disetel oleh platform hosting.
+You need Node.js 20 or newer, `yt-dlp`, and FFmpeg. If system FFmpeg is missing, the bot falls back to the optional `ffmpeg-static` package.
 
-## Persiapan Kunci (Wajib Aman)
-
-1. **Discord Developer Portal** (`https://discord.com/developers/applications`):
-   - Buat aplikasi baru -> salin **Application ID** ke `DISCORD_CLIENT_ID`.
-   - Menu **Bot** -> Reset/salin token ke `DISCORD_TOKEN`.
-   - Menu **OAuth2 -> URL Generator**: centang `bot` dan `applications.commands`, izin bot minimal: `View Channels`, `Send Messages`, `Embed Links`, `Connect`, `Speak`. Undang bot ke server.
-2. **Spotify Developer Dashboard** (`https://developer.spotify.com/dashboard`, opsional untuk link Spotify):
-   - Buat aplikasi -> salin **Client ID** ke `SPOTIFY_CLIENT_ID` dan **Client Secret** ke `SPOTIFY_CLIENT_SECRET`.
-
-Jangan pernah memasukkan file `.env` ke GitHub (sudah diblokir oleh `.gitignore`).
-
-## Menjalankan Lokal (Pengembangan)
-
-```powershell
-Copy-Item .env.example .env
-# Edit .env lalu isi DISCORD_TOKEN dan DISCORD_CLIENT_ID
+```sh
+git clone https://github.com/brbrpatapimm/SuperBot.git
+cd SuperBot
+cp .env.example .env
 npm install
 npm run register
 npm start
 ```
 
-Catatan lokal Windows: pastikan `yt-dlp` terpasang (mis. `winget install yt-dlp.yt-dlp`). `FFmpeg` akan memakai `ffmpeg` sistem jika ada, atau fallback ke `ffmpeg-static`.
+Before running the last two commands, add `DISCORD_TOKEN` and `DISCORD_CLIENT_ID` to `.env`. On Windows PowerShell, copy the template with `Copy-Item .env.example .env`.
 
-## Deploy Online Gratis
+## Discord and Spotify Setup
 
-### 1. Railway Free (tanpa kartu, paling cepat)
-- Hubungkan repo GitHub `brbrpatapimm/SuperBot` ke proyek Railway baru; `Dockerfile` akan terdeteksi otomatis.
-- Isi environment variables (`DISCORD_TOKEN`, `DISCORD_CLIENT_ID`, opsional `SPOTIFY_CLIENT_ID`, `SPOTIFY_CLIENT_SECRET`, `DISCORD_GUILD_ID`).
-- Jalankan `npm run register` satu kali dari PC lokal (atau lewat shell/one-off command) untuk mendaftarkan slash commands.
-- Catatan: paket Free memberi kredit `$5/bulan` dan berhenti jika kredit habis sebelum siklus berikutnya.
+1. Open the Discord Developer Portal (`https://discord.com/developers/applications`), create an app, and copy the Application ID into `DISCORD_CLIENT_ID`.
+2. In the **Bot** tab, copy or reset the token into `DISCORD_TOKEN`.
+3. In **OAuth2 -> URL Generator**, select `bot` and `applications.commands`, grant `View Channels`, `Send Messages`, `Embed Links`, `Connect`, and `Speak`, then invite the bot to your server.
+4. Optional for Spotify links: create an app in the Spotify Developer Dashboard (`https://developer.spotify.com/dashboard`) and set `SPOTIFY_CLIENT_ID` and `SPOTIFY_CLIENT_SECRET` in `.env`.
 
-### 2. Oracle Cloud Always Free (paling lega untuk 24/7)
-- Buat VM Ubuntu ARM (Ampere A1 Always Free) lalu pasang Docker.
-- Clone repo, buat `.env`, lalu build & jalankan container:
+`.gitignore` excludes `.env` so tokens are not committed.
 
-```bash
+## Commands
+
+- `/play <query>`: search YouTube by title, play a YouTube video or playlist URL, or load a Spotify track, album, or playlist link (`open.spotify.com`, `spotify.link`, `spoti.fi`, or `spotify:` URI).
+- `/pause` and `/resume`: pause or resume the current track.
+- `/skip`: advance past the current track.
+- `/stop`: stop playback, clear the queue, and leave the voice channel.
+- `/queue`: show the current track and up to 15 upcoming tracks, plus current volume and loop mode.
+- `/nowplaying`: show details for the current track.
+- `/volume <level>`: set playback volume from `1` to `150` using logarithmic scaling.
+- `/loop <mode>`: repeat `off`, `track`, or `queue`.
+- `/shuffle`: shuffle the queued tracks.
+
+## Configuration
+
+All variables are listed in `.env.example`:
+
+- `DISCORD_TOKEN` (required): bot token from Discord.
+- `DISCORD_CLIENT_ID` (required for `npm run register`): Discord application ID.
+- `DISCORD_GUILD_ID` (optional): register slash commands immediately in one server instead of globally.
+- `SPOTIFY_CLIENT_ID` and `SPOTIFY_CLIENT_SECRET` (optional): required only for Spotify links and URIs.
+- `YT_DLP_PATH` (default `yt-dlp`): custom path to the `yt-dlp` binary.
+- `FFMPEG_PATH` (optional): custom path to FFmpeg. If unset, the bot checks `ffmpeg` in `PATH` and then `ffmpeg-static`.
+- `IDLE_DISCONNECT_MS` (default `180000`, range `15000` to `3600000`): wait time before leaving after the queue ends or the voice channel has no human listeners.
+- `MAX_QUEUE_SIZE` (default `100`, range `1` to `500`): maximum queued tracks per server.
+- `DEFAULT_VOLUME` (default `50`, range `1` to `150`): starting volume percentage.
+- `PORT` (optional, range `0` to `65535`): when set above `0`, starts an HTTP server on `0.0.0.0` serving `/` and `/health` with JSON status (`200` when ready, `503` while starting).
+
+## Deploy with Docker
+
+The `Dockerfile` builds on `node:22-bookworm-slim` with `ffmpeg`, `python3`, and the latest `yt-dlp` binary downloaded during image build. It skips optional npm dependencies and runs as non-root user `botuser`.
+
+```sh
 docker build -t superbot .
 docker run -d --name superbot --restart unless-stopped --env-file .env superbot
 docker exec superbot npm run register
 ```
 
-### 3. Panel Bot Gratis (Wispbyte / Bot-Hosting)
-- Deploy dari repo GitHub, pastikan runtime Node.js 20+, `yt-dlp`, dan `ffmpeg` tersedia (atau gunakan `ffmpeg-static`).
-- Isi environment variables di panel dan jalankan `npm run register` sekali.
+On platforms that detect Dockerfiles automatically (such as Railway), set the environment variables in the dashboard and run `npm run register` once. On panel hosts like Wispbyte or Bot-Hosting, make sure Node.js 20+, `yt-dlp`, and FFmpeg (or `ffmpeg-static`) are available.
+
+## Verification
+
+Run syntax checks across all files in `src/` with:
+
+```sh
+npm run check
+```
+
+## Limitations
+
+- Audio never streams from Spotify directly. SuperBot reads metadata via the Spotify Web API and searches YouTube right before each track plays.
+- YouTube frequently rate-limits or blocks cloud hosting IPs, and YouTube changes require updating `yt-dlp`.
+- Playback uses Discord end-to-end voice encryption (DAVE) via `@discordjs/voice` (`^0.19.2`) and `@snazzah/davey` (`^0.2.1`); live Discord voice streaming is not verified by `npm run check`.
+- Free hosting tiers carry usage limits (for example, Railway Free stops when its monthly credit runs out, and free panels often require periodic logins or renewals).

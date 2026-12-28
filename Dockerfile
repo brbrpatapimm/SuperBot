@@ -2,7 +2,7 @@ FROM node:22-bookworm-slim
 
 ENV NODE_ENV=production
 
-# ffmpeg untuk transkode audio, python3 + curl untuk yt-dlp terbaru
+# Install ffmpeg for audio transcoding, plus python3 and curl to download yt-dlp
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ffmpeg \
     python3 \
@@ -21,7 +21,7 @@ RUN npm ci --omit=dev --omit=optional || npm install --omit=dev --omit=optional
 
 COPY src ./src
 
-# Jalankan sebagai non-root user
+# Run as a non-root user
 RUN useradd -m -u 1001 botuser && chown -R botuser:botuser /app
 USER botuser
 

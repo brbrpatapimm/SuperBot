@@ -1,7 +1,7 @@
 {
   "name": "superbot",
   "version": "1.0.0",
-  "description": "Lightweight Discord music bot with YouTube, Spotify metadata, and DAVE voice support",
+  "description": "Discord music bot that plays YouTube audio and Spotify track links or playlists in voice channels without needing Lavalink.",
   "type": "module",
   "main": "src/index.js",
   "engines": {

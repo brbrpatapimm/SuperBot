@@ -38,7 +38,7 @@ export async function resolveFfmpegPath() {
     cachedFfmpegPath = "ffmpeg";
     return cachedFfmpegPath;
   } catch {
-    // Fallback ke ffmpeg-static bila sistem tidak punya ffmpeg (mis. Windows / panel ringan)
+    // Fall back to ffmpeg-static when system ffmpeg is unavailable.
   }
 
   try {
@@ -49,11 +49,11 @@ export async function resolveFfmpegPath() {
       return cachedFfmpegPath;
     }
   } catch {
-    // Lanjut lempar error informatif di bawah
+    // Fall through to report a setup error below.
   }
 
   throw new Error(
-    "FFmpeg tidak ditemukan. Instal ffmpeg di sistem, pasang ffmpeg-static, atau isi FFMPEG_PATH di .env."
+    "FFmpeg was not found. Install ffmpeg, install ffmpeg-static, or set FFMPEG_PATH in .env."
   );
 }
 
@@ -77,7 +77,7 @@ function runYtDlpJson(args, timeoutMs = 20_000) {
       if (finished) return;
       finished = true;
       proc.kill("SIGKILL");
-      reject(new Error("Pencarian YouTube melewati batas waktu."));
+      reject(new Error("YouTube lookup timed out."));
     }, timeoutMs);
 
     proc.stdout.on("data", (chunk) => stdoutChunks.push(chunk));
@@ -92,12 +92,12 @@ function runYtDlpJson(args, timeoutMs = 20_000) {
       if (err.code === "ENOENT") {
         reject(
           new Error(
-            `yt-dlp tidak ditemukan (${config.ytDlpPath}). Instal yt-dlp atau isi YT_DLP_PATH di .env.`
+            `yt-dlp was not found at ${config.ytDlpPath}. Install yt-dlp or set YT_DLP_PATH in .env.`
           )
         );
         return;
       }
-      reject(new Error(`Gagal menjalankan yt-dlp: ${err.message}`));
+      reject(new Error(`Failed to run yt-dlp: ${err.message}`));
     });
 
     proc.on("close", (code) => {
@@ -107,7 +107,7 @@ function runYtDlpJson(args, timeoutMs = 20_000) {
 
       if (code !== 0) {
         const detail = stderrText.trim().split("\n").pop() || `exit code ${code}`;
-        reject(new Error(`yt-dlp gagal membaca lagu: ${detail}`));
+        reject(new Error(`yt-dlp failed to read track metadata: ${detail}`));
         return;
       }
 
@@ -115,7 +115,7 @@ function runYtDlpJson(args, timeoutMs = 20_000) {
         const raw = Buffer.concat(stdoutChunks).toString("utf8");
         resolve(JSON.parse(raw));
       } catch {
-        reject(new Error("Hasil metadata dari yt-dlp tidak valid."));
+        reject(new Error("yt-dlp returned invalid JSON metadata."));
       }
     });
   });
@@ -157,12 +157,12 @@ function normalizeYouTubeEntry(entry, requestedBy) {
 export async function resolveYouTube(input, requestedBy, maxTracks = config.maxQueueSize) {
   const trimmed = input.trim();
   if (!trimmed) {
-    throw new Error("Masukkan judul lagu atau tautan YouTube/Spotify.");
+    throw new Error("Enter a song title or a YouTube/Spotify URL.");
   }
 
   const isUrl = isYouTubeUrl(trimmed);
   if (looksLikeUrl(trimmed) && !isUrl) {
-    throw new Error("Tautan tidak didukung. Gunakan tautan YouTube atau Spotify.");
+    throw new Error("Unsupported URL. Use a YouTube or Spotify link.");
   }
 
   const limit = Math.max(1, Math.min(maxTracks, config.maxQueueSize));
@@ -187,7 +187,7 @@ export async function resolveYouTube(input, requestedBy, maxTracks = config.maxQ
   }
 
   if (tracks.length === 0) {
-    throw new Error("Lagu tidak ditemukan di YouTube.");
+    throw new Error("No matching track was found on YouTube.");
   }
 
   const label = data?.title && tracks.length > 1 ? data.title : tracks[0].title;
@@ -196,7 +196,7 @@ export async function resolveYouTube(input, requestedBy, maxTracks = config.maxQ
 
 export async function spawnAudioPipeline(videoUrl) {
   if (!isYouTubeUrl(videoUrl)) {
-    throw new Error("URL audio bukan tautan YouTube yang valid.");
+    throw new Error("Audio URL is not a valid YouTube link.");
   }
 
   const ffmpegBin = await resolveFfmpegPath();
@@ -253,7 +253,7 @@ export async function spawnAudioPipeline(videoUrl) {
     ffErr = appendBounded(ffErr, chunk);
   });
 
-  // Hindari uncaught EPIPE ketika skip/stop menutup pipe lebih dulu
+  // Ignore EPIPE when skip or stop closes the pipe early.
   ffmpeg.stdin.on("error", () => {});
   ytDlp.stdout.on("error", () => {});
 

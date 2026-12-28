@@ -13,17 +13,17 @@ try {
       { body: commandDefinitions }
     );
     console.log(
-      `Berhasil mendaftarkan ${commandDefinitions.length} slash command ke guild ${config.discordGuildId}.`
+      `Registered ${commandDefinitions.length} slash commands to guild ${config.discordGuildId}.`
     );
   } else {
     await rest.put(Routes.applicationCommands(config.discordClientId), {
       body: commandDefinitions,
     });
     console.log(
-      `Berhasil mendaftarkan ${commandDefinitions.length} slash command secara global (bisa butuh hingga 1 jam untuk tampil).`
+      `Registered ${commandDefinitions.length} slash commands globally (may take up to 1 hour to appear).`
     );
   }
 } catch (err) {
-  console.error("Gagal mendaftarkan slash command:", err?.message ?? err);
+  console.error("Failed to register slash commands:", err?.message ?? err);
   process.exitCode = 1;
 }

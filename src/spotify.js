@@ -38,7 +38,7 @@ async function resolveShortSpotifyUrl(rawUrl) {
   });
   const finalUrl = new URL(response.url);
   if (!SPOTIFY_HOSTS.has(finalUrl.hostname.toLowerCase())) {
-    throw new Error("Tautan pendek Spotify tidak mengarah ke open.spotify.com.");
+    throw new Error("Short Spotify link did not redirect to open.spotify.com.");
   }
   return finalUrl.toString();
 }
@@ -58,7 +58,7 @@ export function parseSpotifyResource(rawInput) {
   }
   if (!SPOTIFY_HOSTS.has(parsed.hostname.toLowerCase())) return null;
 
-  // Mendukung path /track/<id> maupun /intl-id/track/<id>
+  // Matches both /track/<id> and locale-prefixed paths like /intl-id/track/<id>.
   const parts = parsed.pathname.split("/").filter(Boolean);
   const typeIndex = parts.findIndex((p) => p === "track" || p === "album" || p === "playlist");
   if (typeIndex === -1 || !parts[typeIndex + 1]) return null;
@@ -73,7 +73,7 @@ export function parseSpotifyResource(rawInput) {
 async function getAccessToken() {
   if (!hasSpotifyCredentials()) {
     throw new Error(
-      "Kredensial Spotify belum diisi. Set SPOTIFY_CLIENT_ID dan SPOTIFY_CLIENT_SECRET di file .env atau environment hosting."
+      "Spotify credentials are missing. Set SPOTIFY_CLIENT_ID and SPOTIFY_CLIENT_SECRET in .env or your host environment."
     );
   }
 
@@ -98,7 +98,7 @@ async function getAccessToken() {
   });
 
   if (!response.ok) {
-    throw new Error(`Gagal autentikasi Spotify API (HTTP ${response.status}).`);
+    throw new Error(`Spotify API authentication failed (HTTP ${response.status}).`);
   }
 
   const data = await response.json();
@@ -119,10 +119,10 @@ async function spotifyFetchJson(path) {
   });
 
   if (response.status === 404) {
-    throw new Error("Lagu, album, atau playlist Spotify tidak ditemukan atau bersifat privat.");
+    throw new Error("Spotify track, album, or playlist was not found or is private.");
   }
   if (!response.ok) {
-    throw new Error(`Spotify API mengembalikan error (HTTP ${response.status}).`);
+    throw new Error(`Spotify API returned an error (HTTP ${response.status}).`);
   }
   return response.json();
 }
@@ -141,7 +141,7 @@ function normalizeSpotifyTrack(item, requestedBy) {
     title: item.name,
     artist: artist || "Unknown Artist",
     durationSec,
-    url: null, // Di-resolve ke YouTube saat akan diputar (lazy) agar cepat & hemat limit
+    url: null, // Resolved lazily via YouTube right before playback to avoid upfront rate limits.
     displayUrl: item.external_urls?.spotify ?? null,
     thumbnail: item.album?.images?.[0]?.url ?? null,
     source: "spotify",
@@ -154,7 +154,7 @@ export async function resolveSpotify(rawInput, requestedBy, maxTracks = config.m
   const expanded = await resolveShortSpotifyUrl(rawInput.trim());
   const resource = parseSpotifyResource(expanded);
   if (!resource) {
-    throw new Error("Tautan Spotify tidak didukung. Gunakan link track, album, atau playlist.");
+    throw new Error("Unsupported Spotify link. Use a track, album, or playlist link.");
   }
 
   const limit = Math.max(1, Math.min(maxTracks, config.maxQueueSize));
@@ -162,7 +162,7 @@ export async function resolveSpotify(rawInput, requestedBy, maxTracks = config.m
   if (resource.type === "track") {
     const data = await spotifyFetchJson(`/tracks/${resource.id}`);
     const track = normalizeSpotifyTrack(data, requestedBy);
-    if (!track) throw new Error("Data lagu Spotify tidak valid.");
+    if (!track) throw new Error("Spotify track metadata is invalid or local-only.");
     return { label: track.title, tracks: [track] };
   }
 
@@ -178,11 +178,11 @@ export async function resolveSpotify(rawInput, requestedBy, maxTracks = config.m
         tracks.push(track);
       }
     }
-    if (tracks.length === 0) throw new Error("Album Spotify ini kosong.");
-    return { label: data.name ?? "Album Spotify", tracks };
+    if (tracks.length === 0) throw new Error("This Spotify album is empty.");
+    return { label: data.name ?? "Spotify Album", tracks };
   }
 
-  // Playlist: ikuti pagination next sampai batas maxTracks
+  // Follow playlist pagination until the queue limit is reached.
   const data = await spotifyFetchJson(`/playlists/${resource.id}?fields=name,tracks(items(track(name,duration_ms,external_urls,artists(name),album(images))),next)`);
   const tracks = [];
   let nextUrl = data.tracks?.next ?? null;
@@ -209,7 +209,7 @@ export async function resolveSpotify(rawInput, requestedBy, maxTracks = config.m
   }
 
   if (tracks.length === 0) {
-    throw new Error("Playlist Spotify kosong atau tidak berisi lagu yang bisa diputar.");
+    throw new Error("This Spotify playlist is empty or has no playable tracks.");
   }
-  return { label: data.name ?? "Playlist Spotify", tracks };
+  return { label: data.name ?? "Spotify Playlist", tracks };
 }

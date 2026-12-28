@@ -30,7 +30,7 @@ export function validateBotConfig({ requireClientId = false } = {}) {
   if (requireClientId && !config.discordClientId) missing.push("DISCORD_CLIENT_ID");
   if (missing.length > 0) {
     throw new Error(
-      `Variabel lingkungan wajib belum diisi: ${missing.join(", ")}. Salin .env.example ke .env lalu isi nilainya.`
+      `Missing required environment variable(s): ${missing.join(", ")}. Copy .env.example to .env and set them before starting.`
     );
   }
 }

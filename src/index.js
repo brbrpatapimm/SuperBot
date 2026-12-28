@@ -34,10 +34,10 @@ function replyEphemeral(interaction, content) {
 function checkSameVoiceChannel(interaction, queue) {
   const memberChannel = interaction.member?.voice?.channel;
   if (!memberChannel) {
-    return "Kamu harus masuk ke ruang suara terlebih dahulu.";
+    return "Join a voice channel first.";
   }
   if (queue?.voiceChannelId && memberChannel.id !== queue.voiceChannelId) {
-    return "Kamu harus berada di ruang suara yang sama dengan bot.";
+    return "Join the same voice channel as the bot.";
   }
   return null;
 }
@@ -45,7 +45,7 @@ function checkSameVoiceChannel(interaction, queue) {
 async function handlePlay(interaction) {
   const memberChannel = interaction.member?.voice?.channel;
   if (!memberChannel) {
-    await replyEphemeral(interaction, "Masuk ke ruang suara dulu sebelum memakai `/play`.");
+    await replyEphemeral(interaction, "Join a voice channel before using `/play`.");
     return;
   }
 
@@ -57,14 +57,14 @@ async function handlePlay(interaction) {
   ) {
     await replyEphemeral(
       interaction,
-      "Bot tidak punya izin **Connect** atau **Speak** di ruang suara itu."
+      "The bot lacks **Connect** or **Speak** permission in that voice channel."
     );
     return;
   }
 
   const existingQueue = music.get(interaction.guildId);
   if (existingQueue?.voiceChannelId && memberChannel.id !== existingQueue.voiceChannelId) {
-    await replyEphemeral(interaction, "Bot sedang aktif di ruang suara lain.");
+    await replyEphemeral(interaction, "The bot is already active in another voice channel.");
     return;
   }
 
@@ -78,7 +78,7 @@ async function handlePlay(interaction) {
     : config.maxQueueSize;
   if (remaining === 0) {
     await interaction.editReply(
-      `Antrean sudah penuh (maksimal ${config.maxQueueSize} lagu).`
+      `Queue is full (maximum ${config.maxQueueSize} tracks).`
     );
     return;
   }
@@ -98,24 +98,24 @@ async function handlePlay(interaction) {
   if (info.addedCount === 1) {
     const first = result.tracks[0];
     const msg = info.started
-      ? `Memutar **${first.title}** (${formatDuration(first.durationSec)}).`
-      : `Ditambahkan ke antrean (#${info.position}): **${first.title}** (${formatDuration(first.durationSec)}).`;
+      ? `Playing **${first.title}** (${formatDuration(first.durationSec)}).`
+      : `Added to queue (#${info.position}): **${first.title}** (${formatDuration(first.durationSec)}).`;
     await interaction.editReply(msg);
     return;
   }
 
   const extra = info.truncated
-    ? ` (dibatasi sampai kapasitas antrean ${config.maxQueueSize})`
+    ? ` (capped at queue limit of ${config.maxQueueSize})`
     : "";
   await interaction.editReply(
-    `Menambahkan **${info.addedCount} lagu** dari **${result.label}** ke antrean${extra}.`
+    `Added **${info.addedCount} tracks** from **${result.label}** to the queue${extra}.`
   );
 }
 
 function buildQueueEmbed(queue) {
   const currentText = queue.current
-    ? `**${queue.current.title}** (${formatDuration(queue.current.durationSec)}) - diminta oleh ${queue.current.requestedBy}`
-    : "Tidak ada lagu yang sedang diputar.";
+    ? `**${queue.current.title}** (${formatDuration(queue.current.durationSec)}) - requested by ${queue.current.requestedBy}`
+    : "Nothing is currently playing.";
 
   const upcoming = queue.tracks.slice(0, 15);
   const upcomingText =
@@ -126,19 +126,19 @@ function buildQueueEmbed(queue) {
               `${idx + 1}. **${t.title}** (${formatDuration(t.durationSec)})`
           )
           .join("\n")
-      : "Antrean kosong.";
+      : "Queue is empty.";
 
   const overflow =
     queue.tracks.length > upcoming.length
-      ? `\n...dan ${queue.tracks.length - upcoming.length} lagu lainnya.`
+      ? `\n...and ${queue.tracks.length - upcoming.length} more.`
       : "";
 
   return new EmbedBuilder()
     .setColor(0x5865f2)
-    .setTitle("Antrean SuperBot")
+    .setTitle("SuperBot Queue")
     .addFields(
-      { name: "Sedang diputar", value: currentText },
-      { name: `Berikutnya (${queue.tracks.length})`, value: `${upcomingText}${overflow}` },
+      { name: "Now playing", value: currentText },
+      { name: `Up next (${queue.tracks.length})`, value: `${upcomingText}${overflow}` },
       { name: "Volume", value: `${queue.volume}%`, inline: true },
       { name: "Loop", value: queue.loopMode, inline: true }
     );
@@ -146,7 +146,7 @@ function buildQueueEmbed(queue) {
 
 client.once(Events.ClientReady, (readyClient) => {
   console.log(
-    `SuperBot aktif sebagai ${readyClient.user.tag} di ${readyClient.guilds.cache.size} server.`
+    `SuperBot online as ${readyClient.user.tag} in ${readyClient.guilds.cache.size} server(s).`
   );
 });
 
@@ -155,7 +155,7 @@ client.on(Events.VoiceStateUpdate, (oldState, newState) => {
   const queue = music.get(guild.id);
   if (!queue || !queue.voiceChannelId) return;
 
-  // Jika bot di-kick / keluar manual dari voice channel
+  // Clear the queue if the bot is kicked or disconnected from voice.
   if (
     newState.id === client.user?.id &&
     oldState.channelId &&
@@ -165,7 +165,7 @@ client.on(Events.VoiceStateUpdate, (oldState, newState) => {
     return;
   }
 
-  // Jika bot dipindahkan ke channel lain
+  // Track the new channel when the bot is moved.
   if (newState.id === client.user?.id && newState.channelId) {
     queue.voiceChannelId = newState.channelId;
   }
@@ -175,7 +175,7 @@ client.on(Events.VoiceStateUpdate, (oldState, newState) => {
 
   const humans = channel.members.filter((m) => !m.user.bot).size;
   if (humans === 0) {
-    queue.scheduleIdleDisconnect("Ruang suara kosong");
+    queue.scheduleIdleDisconnect("Voice channel is empty");
   } else if (queue.current || queue.tracks.length > 0) {
     queue.clearIdleTimer();
   }
@@ -194,7 +194,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
 
       case "pause": {
         if (!queue?.current) {
-          await replyEphemeral(interaction, "Tidak ada lagu yang sedang diputar.");
+          await replyEphemeral(interaction, "Nothing is currently playing.");
           return;
         }
         const err = checkSameVoiceChannel(interaction, queue);
@@ -203,13 +203,13 @@ client.on(Events.InteractionCreate, async (interaction) => {
           return;
         }
         queue.pause();
-        await interaction.reply("Lagu dijeda.");
+        await interaction.reply("Playback paused.");
         return;
       }
 
       case "resume": {
         if (!queue?.current) {
-          await replyEphemeral(interaction, "Tidak ada lagu yang dijeda.");
+          await replyEphemeral(interaction, "Nothing is paused.");
           return;
         }
         const err = checkSameVoiceChannel(interaction, queue);
@@ -218,13 +218,13 @@ client.on(Events.InteractionCreate, async (interaction) => {
           return;
         }
         queue.resume();
-        await interaction.reply("Lagu dilanjutkan.");
+        await interaction.reply("Playback resumed.");
         return;
       }
 
       case "skip": {
         if (!queue?.current && !queue?.tracks.length) {
-          await replyEphemeral(interaction, "Tidak ada lagu untuk dilewati.");
+          await replyEphemeral(interaction, "Nothing to skip.");
           return;
         }
         const err = checkSameVoiceChannel(interaction, queue);
@@ -232,15 +232,15 @@ client.on(Events.InteractionCreate, async (interaction) => {
           await replyEphemeral(interaction, err);
           return;
         }
-        const skippedTitle = queue.current?.title ?? "lagu";
+        const skippedTitle = queue.current?.title ?? "track";
         queue.skip();
-        await interaction.reply(`Melewati **${skippedTitle}**.`);
+        await interaction.reply(`Skipped **${skippedTitle}**.`);
         return;
       }
 
       case "stop": {
         if (!queue) {
-          await replyEphemeral(interaction, "Bot tidak sedang berada di ruang suara.");
+          await replyEphemeral(interaction, "The bot is not in a voice channel.");
           return;
         }
         const err = checkSameVoiceChannel(interaction, queue);
@@ -249,13 +249,13 @@ client.on(Events.InteractionCreate, async (interaction) => {
           return;
         }
         queue.destroy();
-        await interaction.reply("Musik dihentikan dan antrean dibersihkan.");
+        await interaction.reply("Stopped playback and cleared the queue.");
         return;
       }
 
       case "queue": {
         if (!queue || (!queue.current && queue.tracks.length === 0)) {
-          await replyEphemeral(interaction, "Antrean masih kosong.");
+          await replyEphemeral(interaction, "The queue is empty.");
           return;
         }
         await interaction.reply({ embeds: [buildQueueEmbed(queue)] });
@@ -264,21 +264,21 @@ client.on(Events.InteractionCreate, async (interaction) => {
 
       case "nowplaying": {
         if (!queue?.current) {
-          await replyEphemeral(interaction, "Tidak ada lagu yang sedang diputar.");
+          await replyEphemeral(interaction, "Nothing is currently playing.");
           return;
         }
         const track = queue.current;
         const status =
-          queue.player.state.status === AudioPlayerStatus.Paused ? "Dijeda" : "Diputar";
+          queue.player.state.status === AudioPlayerStatus.Paused ? "Paused" : "Playing";
         const embed = new EmbedBuilder()
           .setColor(track.source === "spotify" ? 0x1db954 : 0xff0000)
-          .setTitle(`Sedang ${status}`)
+          .setTitle(status)
           .setDescription(
             track.displayUrl ? `[${track.title}](${track.displayUrl})` : track.title
           )
           .addFields(
-            { name: "Artis/Channel", value: track.artist || "-", inline: true },
-            { name: "Durasi", value: formatDuration(track.durationSec), inline: true },
+            { name: "Artist / Channel", value: track.artist || "-", inline: true },
+            { name: "Duration", value: formatDuration(track.durationSec), inline: true },
             { name: "Volume / Loop", value: `${queue.volume}% / ${queue.loopMode}`, inline: true }
           );
         if (track.thumbnail) embed.setThumbnail(track.thumbnail);
@@ -288,7 +288,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
 
       case "volume": {
         if (!queue) {
-          await replyEphemeral(interaction, "Bot tidak sedang memutar musik.");
+          await replyEphemeral(interaction, "The bot is not playing right now.");
           return;
         }
         const err = checkSameVoiceChannel(interaction, queue);
@@ -298,13 +298,13 @@ client.on(Events.InteractionCreate, async (interaction) => {
         }
         const level = interaction.options.getInteger("level", true);
         const applied = queue.setVolume(level);
-        await interaction.reply(`Volume diatur ke **${applied}%**.`);
+        await interaction.reply(`Volume set to **${applied}%**.`);
         return;
       }
 
       case "loop": {
         if (!queue) {
-          await replyEphemeral(interaction, "Bot tidak sedang memutar musik.");
+          await replyEphemeral(interaction, "The bot is not playing right now.");
           return;
         }
         const err = checkSameVoiceChannel(interaction, queue);
@@ -314,13 +314,13 @@ client.on(Events.InteractionCreate, async (interaction) => {
         }
         const mode = interaction.options.getString("mode", true);
         queue.setLoopMode(mode);
-        await interaction.reply(`Mode loop diatur ke **${mode}**.`);
+        await interaction.reply(`Loop mode set to **${mode}**.`);
         return;
       }
 
       case "shuffle": {
         if (!queue || queue.tracks.length < 2) {
-          await replyEphemeral(interaction, "Butuh minimal 2 lagu di antrean untuk diacak.");
+          await replyEphemeral(interaction, "Need at least 2 queued tracks to shuffle.");
           return;
         }
         const err = checkSameVoiceChannel(interaction, queue);
@@ -329,16 +329,16 @@ client.on(Events.InteractionCreate, async (interaction) => {
           return;
         }
         const count = queue.shuffle();
-        await interaction.reply(`Mengacak **${count} lagu** di antrean.`);
+        await interaction.reply(`Shuffled **${count} tracks** in the queue.`);
         return;
       }
 
       default:
-        await replyEphemeral(interaction, "Perintah tidak dikenali.");
+        await replyEphemeral(interaction, "Unknown command.");
     }
   } catch (err) {
     console.error(`[cmd:${interaction.commandName}]`, err?.message ?? err);
-    const msg = err instanceof Error ? err.message : "Terjadi kesalahan tak terduga.";
+    const msg = err instanceof Error ? err.message : "An unexpected error occurred.";
     await replyEphemeral(interaction, msg).catch(() => {});
   }
 });
@@ -365,12 +365,12 @@ if (config.port > 0) {
     res.end();
   });
   healthServer.listen(config.port, "0.0.0.0", () => {
-    console.log(`Health check aktif di port ${config.port}.`);
+    console.log(`Health check listening on port ${config.port}.`);
   });
 }
 
 function shutdown(signal) {
-  console.log(`Menerima ${signal}, mematikan SuperBot...`);
+  console.log(`Received ${signal}, shutting down SuperBot.`);
   music.destroyAll();
   healthServer?.close();
   client.destroy();
@@ -381,6 +381,6 @@ process.on("SIGINT", () => shutdown("SIGINT"));
 process.on("SIGTERM", () => shutdown("SIGTERM"));
 
 client.login(config.discordToken).catch((err) => {
-  console.error("Gagal login ke Discord:", err?.message ?? err);
+  console.error("Failed to log in to Discord:", err?.message ?? err);
   process.exit(1);
 });
