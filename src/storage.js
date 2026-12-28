@@ -1,12 +1,16 @@
 import { SessionStore } from './sessions.js';
 
 export async function openStore(file, url = process.env.DATABASE_URL?.trim()) {
-  if (!url) return new SessionStore(file);
+  if (!url) {
+    console.log(`[storage] using SQLite (${file})`);
+    return new SessionStore(file);
+  }
   const { default: postgres } = await import('postgres');
   const sql = postgres(url, { max: 3, connect_timeout: 5, idle_timeout: 30,
     connection: { statement_timeout: 5000 } });
   try {
     await sql.unsafe('CREATE TABLE IF NOT EXISTS superbot_sessions (guild TEXT PRIMARY KEY, body JSONB NOT NULL)');
+    console.log('[storage] using PostgreSQL (superbot_sessions)');
     const rows = await sql.unsafe('SELECT guild, body FROM superbot_sessions');
     const initial = rows.filter(({body}) => body?.version === 1 && body.voice && Array.isArray(body.tracks));
     if (initial.length !== rows.length) console.warn('[storage] invalid sessions skipped');

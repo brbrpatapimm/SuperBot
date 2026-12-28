@@ -3,6 +3,7 @@ import { setTimeout as wait } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { Slots } from './sessions.js';
 import { openPipeline } from './pipeline.js';
+import { resetYtDlpCache, resolveYtDlp } from './yt-dlp.js';
 const execute = promisify(execFile);
 import { config } from "./config.js";
 
@@ -68,12 +69,16 @@ async function runYtDlpJson(args, signal) {
   signal?.throwIfAborted();
   const release = searches.take();
   try {
-    const { stdout } = await execute(config.ytDlpPath, ['--ignore-config', ...args], {
+    const ytDlp = await resolveYtDlp();
+    const { stdout } = await execute(ytDlp.path, ['--ignore-config', ...ytDlp.args, ...args], {
       signal, timeout: 20_000, maxBuffer: 4 * 1024 * 1024, windowsHide: true, killSignal: 'SIGKILL'
     });
     return JSON.parse(stdout);
   } catch (err) {
     signal?.throwIfAborted();
+    if (err.code === 'ENOENT') resetYtDlpCache();
+    const detail = String(err.stderr ?? '').trim().split(/\r?\n/).filter(Boolean).pop() ?? err.code ?? err.message;
+    if (detail) console.warn('[yt-dlp] metadata error: ' + String(detail).slice(0, 300));
     if (err.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') throw Error('Track metadata exceeded the size limit.');
     if (err.killed) throw Error('The search timed out.');
     throw Error('Could not read YouTube metadata. Check yt-dlp and the source.');
@@ -83,11 +88,12 @@ async function runYtDlpJson(args, signal) {
 export async function checkAudio() {
   const opts = { timeout: 5000, windowsHide: true, killSignal: 'SIGKILL' };
   try {
-    const binary = await resolveFfmpegPath();
-    await Promise.all([execute(binary, ['-version'], opts), execute(config.ytDlpPath, ['--version'], opts)]);
+    const [binary, ytDlp] = await Promise.all([resolveFfmpegPath(), resolveYtDlp()]);
+    await Promise.all([execute(binary, ['-version'], opts), execute(ytDlp.path, ['--version'], opts)]);
     return true;
   } catch {
     cachedFfmpegPath = null;
+    resetYtDlpCache();
     return false;
   }
 }
@@ -167,11 +173,11 @@ export async function resolveYouTube(input, requestedBy, maxTracks = config.maxQ
 
 export async function spawnAudioPipeline(videoUrl, options = {}) {
   if (!isYouTubeUrl(videoUrl)) throw Error('Invalid audio URL.');
-  const binary = await resolveFfmpegPath();
+  const [binary, ytDlp] = await Promise.all([resolveFfmpegPath(), resolveYtDlp()]);
   // Give a previous stream time to exit after /skip before rejecting a full pool.
   for (let n = 0; n < 40 && streams.used >= streams.limit; n++) {
     await wait(50, undefined, { signal: options.signal });
   }
   options.signal?.throwIfAborted();
-  return openPipeline(config.ytDlpPath, binary, videoUrl, streams, options);
+  return openPipeline(ytDlp.path, binary, videoUrl, streams, { ...options, sourceArgs: ytDlp.args });
 }
