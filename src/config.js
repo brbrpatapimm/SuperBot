@@ -1,0 +1,36 @@
+import "dotenv/config";
+
+function parsePositiveInt(value, fallback, min = 1, max = Number.MAX_SAFE_INTEGER) {
+  const num = Number.parseInt(value ?? "", 10);
+  if (!Number.isFinite(num)) return fallback;
+  return Math.min(max, Math.max(min, num));
+}
+
+export const config = {
+  discordToken: (process.env.DISCORD_TOKEN ?? "").trim(),
+  discordClientId: (process.env.DISCORD_CLIENT_ID ?? "").trim(),
+  discordGuildId: (process.env.DISCORD_GUILD_ID ?? "").trim(),
+  spotifyClientId: (process.env.SPOTIFY_CLIENT_ID ?? "").trim(),
+  spotifyClientSecret: (process.env.SPOTIFY_CLIENT_SECRET ?? "").trim(),
+  ytDlpPath: (process.env.YT_DLP_PATH ?? "yt-dlp").trim() || "yt-dlp",
+  ffmpegPath: (process.env.FFMPEG_PATH ?? "").trim(),
+  idleDisconnectMs: parsePositiveInt(process.env.IDLE_DISCONNECT_MS, 180_000, 15_000, 3_600_000),
+  maxQueueSize: parsePositiveInt(process.env.MAX_QUEUE_SIZE, 100, 1, 500),
+  defaultVolume: parsePositiveInt(process.env.DEFAULT_VOLUME, 50, 1, 150),
+  port: parsePositiveInt(process.env.PORT, 0, 0, 65535),
+};
+
+export function hasSpotifyCredentials() {
+  return Boolean(config.spotifyClientId && config.spotifyClientSecret);
+}
+
+export function validateBotConfig({ requireClientId = false } = {}) {
+  const missing = [];
+  if (!config.discordToken) missing.push("DISCORD_TOKEN");
+  if (requireClientId && !config.discordClientId) missing.push("DISCORD_CLIENT_ID");
+  if (missing.length > 0) {
+    throw new Error(
+      `Variabel lingkungan wajib belum diisi: ${missing.join(", ")}. Salin .env.example ke .env lalu isi nilainya.`
+    );
+  }
+}
