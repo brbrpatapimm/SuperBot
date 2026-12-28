@@ -1,0 +1,232 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
+import { setTimeout as wait } from 'node:timers/promises';
+import { SessionStore, Reservations, Slots } from '../src/sessions.js';
+import { MusicManager, eligible } from '../src/manager.js';
+import { GuildQueue } from '../src/player.js';
+import { queuePage } from '../src/queue-page.js';
+import { openPipeline } from '../src/pipeline.js';
+import { config } from '../src/config.js';
+import { resolveSpotify } from '../src/spotify.js';
+
+const song = title => ({ title, durationSec: 300, requestedBy: 'test' });
+function setup(t) {
+  const store = new SessionStore(':memory:');
+  const manager = new MusicManager(store);
+  const q = new GuildQueue(manager, 'g', null);
+  manager.queues.set('g', q);
+  q.voiceChannelId = 'v';
+  q.playTrack = async () => {};
+  t.after(() => manager.close());
+  return { store, manager, q };
+}
+
+test('100 competing guilds isolate channels, FIFO and cancellation', async () => {
+  const jobs = new Reservations();
+  await Promise.all(Array.from({ length: 100 }, async (_, id) => {
+    const one = jobs.reserve(id, 'a');
+    assert.throws(() => jobs.reserve(id, 'b'));
+    const two = jobs.reserve(id, 'a');
+    const three = jobs.reserve(id, 'a');
+    two.release();
+    let entered = false;
+    const done = three.wait().then(() => { entered = true; });
+    await one.wait();
+    assert.equal(entered, false);
+    one.release();
+    await done;
+    assert.equal(entered, true);
+    jobs.cancel(id);
+    assert(three.signal.aborted);
+    three.release();
+  }));
+  assert.equal(jobs.map.size, 0);
+});
+
+test('stop cancels pending work and removes stored state', async t => {
+  const { manager, q, store } = setup(t);
+  const job = manager.reserve('g', 'v');
+  q.enqueue([song('one')]);
+  q.playNext();
+  const signal = q.attempt.controller.signal;
+  await manager.stop('g');
+  await assert.rejects(job.wait(), { name: 'AbortError' });
+  job.release();
+  assert(signal.aborted);
+  assert.equal(manager.get('g'), undefined);
+  assert.deepEqual(store.all(), []);
+});
+
+test('skip while loading ignores late rejection and keeps empty-room deadline', async t => {
+  const { q } = setup(t);
+  q.setEmpty(true);
+  const timer = q.emptyTimer;
+  let reject;
+  q.playTrack = track => track.title === 'first' ? new Promise((_, fail) => { reject = fail; }) : Promise.resolve();
+  q.enqueue([song('first'), song('second')]);
+  q.playNext();
+  const old = q.attempt;
+  assert(q.skip());
+  reject(Error('late'));
+  await wait(0);
+  assert(old.controller.signal.aborted);
+  assert.equal(q.current.title, 'second');
+  assert.equal(q.consecutiveFailures, 0);
+  assert.equal(q.emptyTimer, timer);
+  q.setLoopMode('queue');
+  q.skip();
+  assert.equal(q.current, null);
+  assert.equal(q.tracks.length, 0);
+});
+
+test('five consecutive playback failures stop this guild only', t => {
+  const { manager, q } = setup(t);
+  const other = manager.reserve('other', 'room');
+  q.enqueue(Array.from({length: 6}, (_, i) => song(String(i))));
+  q.playNext();
+  for (let i = 0; i < 5; i++) q.player.emit('error', Error('simulated'));
+  assert(q.destroyed);
+  assert.equal(q.consecutiveFailures, 5);
+  assert(!other.signal.aborted);
+  other.release();
+});
+
+test('SQLite keeps pause, order and progress, no join with only bots', async t => {
+  const { q, store, manager } = setup(t);
+  q.enqueue([song('a'), song('b')]);
+  q.playNext();
+  q.activeResource = { playbackDuration: 17000 };
+  q.paused = true;
+  q.setVolume(66);
+  q.destroy(true);
+  const state = store.all()[0][1];
+  assert.deepEqual([state.current.title,state.tracks[0].title,state.offset,state.volume,state.paused], ['a','b',17,66,true]);
+  const room = { id:'v', guild:{ id:'g', members:{ me:{} } }, isVoiceBased:()=>true,
+    permissionsFor:()=>({has:()=>true}), members:[{user:{bot:true}}] };
+  const client = {guilds:{cache:new Map([['g',{ channels:{cache:new Map([['v',room]])}}]])}};
+  assert(!eligible(room));
+  await manager.recover(client);
+  assert(!manager.get('g'));
+  assert(manager.saved.has('g'));
+  room.members.push({user:{bot:false}});
+  assert(eligible(room));
+  t.mock.method(GuildQueue.prototype,'connect',async function(channel) { this.voiceChannelId = channel.id; });
+  await manager.recover(client);
+  assert.equal(manager.get('g'), undefined);
+  const job = manager.reserve('g', 'v');
+  const restored = await manager.attach(job, room, null, () => true);
+  job.release();
+  assert(restored.paused);
+  assert.equal(restored.attempt,null);
+  assert.equal(restored.offset,17);
+  assert.equal(restored.tracks.length,1);
+  await manager.stop('g');
+  await manager.recover(client);
+  assert(!manager.get('g'));
+});
+
+test('queue fields fit 1024 and pages retain indexes', () => {
+  const track = song('X'.repeat(2000));
+  const queue = {tracks:Array(21).fill(track),current:track,volume:50,loopMode:'off'};
+  const page = queuePage(queue,2,String);
+  assert(page.fields.every(f=>f.value.length<=1024));
+  assert(page.fields[1].value.startsWith('11.'));
+  assert.throws(()=>queuePage(queue,4,String));
+});
+
+function fakeLaunch(children) {
+  return () => {
+    const p = Object.assign(new EventEmitter(), { stdin:new PassThrough(),stdout:new PassThrough(),
+      kill() { this.emit('close',null); } });
+    children.push(p);
+    return p;
+  };
+}
+
+test('100 pipeline aborts release each slot exactly once', () => {
+  const slots = new Slots(1);
+  for(let n=0;n<100;n++) {
+    const controller = new AbortController();
+    const pipeline = openPipeline('a','b','x',slots,{ launch:fakeLaunch([]),signal:controller.signal });
+    assert.throws(()=>slots.take(),{code:'BUSY'});
+    controller.abort();
+    pipeline.cleanup();
+    assert.equal(slots.used,0);
+    assert(pipeline.stream.destroyed);
+  }
+});
+
+test('startup timeout respects pause, process error reported once', async () => {
+  const slots = new Slots(1);
+  let paused=true, failures=0;
+  const opts={launch:fakeLaunch([]),paused:()=>paused,fail:()=>failures++,interval:5,startup:10};
+  openPipeline('a','b','x',slots,opts);
+  await wait(30);
+  assert.equal(failures,0);
+  paused=false;
+  await wait(60);
+  assert.equal(failures,1);
+  const children=[];
+  openPipeline('a','b','x',slots,{...opts,launch:fakeLaunch(children)});
+  children[0].emit('close',1);
+  children[1].emit('error',Error('late'));
+  assert.equal(failures,2);
+  assert.equal(slots.used,0);
+});
+
+test('Spotify retries 401 once, follows album pages and rejects cycles', async t => {
+  const original = { ...config };
+  t.after(()=>Object.assign(config, original));
+  config.spotifyClientId='fixture';
+  config.spotifyClientSecret='fixture';
+  let tokens=0, requests=0;
+  const next='https://api.spotify.com/v1/albums/test/tracks?offset=1';
+  const replies=[null,{tracks:{items:[{name:'a'}],next}},{items:[{name:'b'}]},
+    {items:{items:[{item:{name:'c'}},{track:{name:'d'}},{is_local:true,track:{name:'e'}}]}},
+    {tracks:{items:[],next}},{items:[],next},{tracks:{items:[],next:'https://example.invalid/'}}];
+  t.mock.method(globalThis,'fetch',async url=>{
+    if(String(url).includes('accounts.spotify.com')) return Response.json({access_token:'fixture'+(++tokens),expires_in:3600});
+    const data=replies[requests++];
+    return data ? Response.json(data) : new Response(null,{status:401});
+  });
+  const id='1234567890123456789012';
+  const resolve=type=>resolveSpotify('spotify:'+type+':'+id,'test',10);
+  assert.deepEqual((await resolve('album')).tracks.map(t=>t.title),['a','b']);
+  assert.equal(tokens,2);
+  assert.deepEqual((await resolve('playlist')).tracks.map(t=>t.title),['c','d']);
+  await assert.rejects(resolve('album'),/repeated/);
+  await assert.rejects(resolve('album'),/URL/);
+  assert.equal(requests,7);
+});
+
+test('async storage orders writes and confirms deletion before stop returns', async () => {
+  const events = [];
+  const manager = new MusicManager({all:()=>[],async save(id,state) {
+    if (state) await wait(10);
+    events.push(state?.name ?? 'delete');
+  }, close() {events.push('close');}});
+  manager.write('g',{name:'first'});
+  manager.write('g',{name:'second'});
+  await manager.stop('g');
+  assert.deepEqual(events, ['first','second','delete']);
+  await manager.close();
+  assert.equal(events.at(-1),'close');
+});
+
+test('recovery starts active session once only when a listener remains', async t => {
+  const store = new SessionStore(':memory:');
+  store.save('g', {version:1,voice:'v',current:song('a'),tracks:[song('b')],paused:false,offset:23,volume:45,loopMode:'off'});
+  const manager = new MusicManager(store);
+  t.after(()=>manager.close());
+  const room = {id:'v',guild:{id:'g',members:{me:{}}},permissionsFor:()=>({has:()=>true}),
+    isVoiceBased:()=>true,members:[{user:{bot:false}}]};
+  const client={guilds:{cache:new Map([['g',{channels:{cache:new Map([['v',room]])}}]])}};
+  t.mock.method(GuildQueue.prototype,'connect',async function(c){this.voiceChannelId=c.id;});
+  const played=[];
+  t.mock.method(GuildQueue.prototype,'playTrack',async function(track){played.push([track.title,this.offset]);});
+  await Promise.all([manager.recover(client),manager.recover(client)]);
+  assert.deepEqual(played,[['a',23]]);
+  assert.deepEqual(manager.get('g').tracks.map(t=>t.title),['b']);
+});

@@ -2,15 +2,13 @@ import {
   AudioPlayerStatus,
   NoSubscriberBehavior,
   StreamType,
-  VoiceConnectionStatus,
   createAudioPlayer,
   createAudioResource,
-  entersState,
-  joinVoiceChannel,
 } from "@discordjs/voice";
 import { EmbedBuilder } from "discord.js";
 import { config } from "./config.js";
-import { resolveYouTube, spawnAudioPipeline } from "./youtube.js";
+import { resolveYouTube, spawnAudioPipeline } from './youtube.js';
+import { connectVoice } from './voice.js';
 
 const MAX_CONSECUTIVE_FAILURES = 5;
 
@@ -45,101 +43,65 @@ export class GuildQueue {
     this.activeResource = null;
     this.activeCleanup = null;
     this.idleTimer = null;
-    this.isTransitioning = false;
-    this.skipLoopOnce = false;
     this.destroyed = false;
     this.consecutiveFailures = 0;
-
-    this.player.on(AudioPlayerStatus.Idle, () => {
-      if (this.destroyed || this.isTransitioning) return;
-      this.handleTrackEnd();
+    this.offset = 0;
+    this.paused = false;
+    this.attempt = null;
+    this.player.on(AudioPlayerStatus.Idle, old => {
+      if (old?.resource && old.resource === this.activeResource) this.finish('end');
     });
-
-    this.player.on("error", (err) => {
-      console.error(`[player:${this.guildId}] error: ${err.message}`);
-      this.safeSend(`Playback failed: ${err.message}`);
-      if (!this.destroyed && !this.isTransitioning) {
-        this.consecutiveFailures += 1;
-        this.cleanupActiveStream();
-        if (this.consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
-          this.safeSend("Too many consecutive playback failures. Stopping playback.");
-          this.destroy();
-          return;
-        }
-        this.current = null;
-        this.playNext();
-      }
+    this.player.on('error', err => {
+      if (this.attempt && (!err.resource || err.resource === this.activeResource)) this.finish('error');
+    });
+    this.player.on(AudioPlayerStatus.Playing, (_, state) => {
+      if (state.resource !== this.activeResource) return;
+      const attempt = this.attempt;
+      if (!attempt || attempt.announced) return;
+      attempt.announced = true;
+      this.announce(this.current);
     });
   }
 
   safeSend(payload) {
     if (!this.textChannel || this.destroyed) return;
     const message = typeof payload === "string" ? { content: payload } : payload;
-    this.textChannel.send(message).catch(() => {});
+    if (typeof this.textChannel.send === 'function') {
+      this.textChannel.send({ ...message, allowedMentions: { parse: [] } }).catch(() => {});
+    }
   }
 
-  async connect(voiceChannel) {
-    if (
-      this.connection &&
-      this.voiceChannelId === voiceChannel.id &&
-      this.connection.state.status !== VoiceConnectionStatus.Destroyed
-    ) {
-      return;
-    }
+  connect(channel) { return connectVoice(this, channel); }
 
-    if (this.connection) {
-      try {
-        this.connection.destroy();
-      } catch {}
-    }
+  get position() {
+    return this.current?.durationSec ? this.offset + Math.floor((this.activeResource?.playbackDuration ?? 0) / 1000) : 0;
+  }
 
-    this.voiceChannelId = voiceChannel.id;
-    const connection = joinVoiceChannel({
-      channelId: voiceChannel.id,
-      guildId: voiceChannel.guild.id,
-      adapterCreator: voiceChannel.guild.voiceAdapterCreator,
-      selfDeaf: true,
-      selfMute: false,
-      daveEncryption: true,
-    });
+  persist() {
+    if (!this.destroyed) this.manager.save(this);
+  }
 
-    this.connection = connection;
-    connection.subscribe(this.player);
-
-    connection.on(VoiceConnectionStatus.Disconnected, async () => {
-      try {
-        await Promise.race([
-          entersState(connection, VoiceConnectionStatus.Signalling, 5_000),
-          entersState(connection, VoiceConnectionStatus.Connecting, 5_000),
-        ]);
-      } catch {
-        if (!this.destroyed) {
-          this.destroy();
-        }
-      }
-    });
-
-    connection.on(VoiceConnectionStatus.Destroyed, () => {
-      if (!this.destroyed) {
+  setEmpty(empty) {
+    if (!empty) {
+      clearTimeout(this.emptyTimer);
+      this.emptyTimer = null;
+    } else if (!this.emptyTimer) {
+      this.emptyTimer = setTimeout(() => {
+        this.safeSend('No listeners remain. Leaving the voice channel.');
         this.destroy();
-      }
-    });
-
-    try {
-      await entersState(connection, VoiceConnectionStatus.Ready, 15_000);
-    } catch {
-      this.destroy();
-      throw new Error("Failed to join the voice channel. Check the bot's Connect and Speak permissions.");
+      }, config.idleDisconnectMs);
+      this.emptyTimer.unref();
     }
   }
 
   cleanupActiveStream() {
+    const previous = this.attempt;
+    this.attempt = null;
     this.activeResource = null;
-    if (this.activeCleanup) {
-      const fn = this.activeCleanup;
-      this.activeCleanup = null;
-      fn();
-    }
+    previous?.controller.abort();
+    this.activeCleanup?.();
+    this.activeCleanup = null;
+    this.player.stop(true);
   }
 
   clearIdleTimer() {
@@ -167,6 +129,7 @@ export class GuildQueue {
     }
     const added = newTracks.slice(0, available);
     this.tracks.push(...added);
+    this.persist();
 
     const shouldStart = !this.current && this.player.state.status === AudioPlayerStatus.Idle;
     return {
@@ -177,88 +140,98 @@ export class GuildQueue {
     };
   }
 
-  async handleTrackEnd() {
+  finish(reason) {
+    if (this.destroyed || (!this.attempt && !(reason === 'skip' && this.paused))) return;
+    const track = this.current;
+    const played = this.activeResource?.playbackDuration ?? 0;
     this.cleanupActiveStream();
-    if (!this.current) {
-      await this.playNext();
-      return;
-    }
-
-    if (this.skipLoopOnce) {
-      this.skipLoopOnce = false;
-      this.current = null;
-      await this.playNext();
-      return;
-    }
-
-    if (this.loopMode === "track") {
-      await this.playTrack(this.current);
-      return;
-    }
-
-    if (this.loopMode === "queue") {
-      this.tracks.push({ ...this.current });
-    }
-
     this.current = null;
-    await this.playNext();
-  }
-
-  async playNext() {
-    if (this.destroyed || this.isTransitioning) return;
-    this.clearIdleTimer();
-
-    if (this.tracks.length === 0) {
-      this.current = null;
-      this.cleanupActiveStream();
-      this.scheduleIdleDisconnect("Queue finished");
-      return;
-    }
-
-    const next = this.tracks.shift();
-    await this.playTrack(next);
-  }
-
-  async playTrack(track) {
-    if (this.destroyed) return;
-    this.isTransitioning = true;
-    this.cleanupActiveStream();
-    this.clearIdleTimer();
-    this.current = track;
-
-    try {
-      // Resolve Spotify tracks lazily so loading a playlist does not burst YouTube requests.
-      if (!track.url && track.source === "spotify" && track.query) {
-        const resolved = await resolveYouTube(track.query, track.requestedBy, 1);
-        const match = resolved.tracks[0];
-        if (!match?.url) {
-          throw new Error(`Could not find YouTube audio for "${track.title}".`);
-        }
-        track.url = match.url;
-        if (!track.durationSec) track.durationSec = match.durationSec;
-        if (!track.thumbnail) track.thumbnail = match.thumbnail;
-      }
-
-      if (this.destroyed) return;
-      if (!track.url) throw new Error(`Missing audio URL for "${track.title}".`);
-
-      const { stream, cleanup } = await spawnAudioPipeline(track.url);
-      if (this.destroyed) {
-        cleanup();
+    this.offset = 0;
+    this.paused = false;
+    if (reason === 'end' && played === 0) reason = 'error';
+    if (played >= 10_000) this.consecutiveFailures = 0;
+    if (reason === 'error') {
+      this.safeSend('Playback failed. Check the source and audio tools.');
+      if (++this.consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
+        this.safeSend('Stopping playback after five consecutive failures.');
+        this.destroy();
         return;
       }
-
-      this.activeCleanup = cleanup;
-      const resource = createAudioResource(stream, {
-        inputType: StreamType.Raw,
-        inlineVolume: true,
-      });
-      resource.volume?.setVolumeLogarithmic(this.volume / 100);
-      this.activeResource = resource;
-
-      this.player.play(resource);
+    } else if (reason === 'end') {
       this.consecutiveFailures = 0;
+      if (this.loopMode === 'track') this.tracks.unshift(track);
+      if (this.loopMode === 'queue') this.tracks.push(track);
+    } else if (reason === 'skip' && this.loopMode === 'queue' && this.tracks.length) {
+      this.tracks.push(track);
+    }
+    this.playNext();
+  }
 
+  playNext() {
+    if (this.destroyed || this.attempt || this.paused) return;
+    this.clearIdleTimer();
+    this.current ??= this.tracks.shift() ?? null;
+    this.persist();
+    if (!this.current) {
+      this.scheduleIdleDisconnect('Queue finished');
+      return;
+    }
+    const attempt = { controller: new AbortController() };
+    this.attempt = attempt;
+    this.playTrack(this.current, attempt).catch(error => {
+      if (this.attempt !== attempt) return;
+      if (error.code === 'BUSY') {
+        this.safeSend('All audio slots are busy. Use /resume to retry.');
+        this.paused = true;
+        this.cleanupActiveStream();
+        this.persist();
+        return;
+      }
+      this.finish('error');
+    });
+  }
+
+  async playTrack(track, attempt) {
+    const signal = attempt.controller.signal;
+    // Resolve Spotify tracks lazily so loading a playlist does not burst YouTube requests.
+    if (!track.url && track.source === "spotify" && track.query) {
+      const resolved = await resolveYouTube(track.query, track.requestedBy, 1, signal);
+      signal.throwIfAborted();
+      const match = resolved.tracks[0];
+      if (!match?.url) {
+        throw new Error(`Could not find YouTube audio for "${track.title}".`);
+      }
+      track.url = match.url;
+      if (!track.durationSec) track.durationSec = match.durationSec;
+      if (!track.thumbnail) track.thumbnail = match.thumbnail;
+    }
+
+    if (this.destroyed) return;
+    if (!track.url) throw new Error(`Missing audio URL for "${track.title}".`);
+
+    const { stream, cleanup } = await spawnAudioPipeline(track.url, {
+      signal, offset: this.offset,
+      paused: () => this.paused || this.player.state.status === AudioPlayerStatus.AutoPaused,
+      fail: () => { if (this.attempt === attempt) this.finish('error'); }
+    });
+    if (this.attempt !== attempt) {
+      cleanup();
+      return;
+    }
+
+    this.activeCleanup = cleanup;
+    const resource = createAudioResource(stream, {
+      inputType: StreamType.Raw,
+      inlineVolume: true,
+    });
+    resource.volume?.setVolumeLogarithmic(this.volume / 100);
+    this.activeResource = resource;
+
+    this.player.play(resource);
+  }
+
+  announce(track) {
+    try {
       const embed = new EmbedBuilder()
         .setColor(track.source === "spotify" ? 0x1db954 : 0xff0000)
         .setTitle("Now playing")
@@ -272,39 +245,31 @@ export class GuildQueue {
         );
       if (track.thumbnail) embed.setThumbnail(track.thumbnail);
       this.safeSend({ embeds: [embed] });
-    } catch (err) {
-      this.cleanupActiveStream();
-      this.consecutiveFailures += 1;
-      this.safeSend(`Failed to play **${track.title}**: ${err.message}`);
-      this.current = null;
-      this.isTransitioning = false;
-
-      if (this.consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
-        this.safeSend("Too many consecutive failures. Stopping playback.");
-        this.destroy();
-        return;
-      }
-      await this.playNext();
-      return;
-    } finally {
-      this.isTransitioning = false;
+    } catch {
+      this.safeSend('Playback started.');
     }
   }
 
   pause() {
-    return this.player.pause(true);
+    if (this.paused || !this.player.pause(true)) return false;
+    this.paused = true;
+    this.persist();
+    return true;
   }
 
   resume() {
-    return this.player.unpause();
+    if (!this.paused || !this.current) return false;
+    if (this.attempt && !this.player.unpause()) return false;
+    this.paused = false;
+    if (!this.attempt) this.playNext();
+    else this.persist();
+    return true;
   }
 
   skip() {
-    if (!this.current && this.tracks.length === 0) return false;
-    if (this.loopMode === "track") {
-      this.skipLoopOnce = true;
-    }
-    this.player.stop(true);
+    if (!this.current) return false;
+    if (!this.attempt && !this.paused) return false;
+    this.finish('skip');
     return true;
   }
 
@@ -312,6 +277,7 @@ export class GuildQueue {
     const clamped = Math.min(150, Math.max(1, Math.round(level)));
     this.volume = clamped;
     this.activeResource?.volume?.setVolumeLogarithmic(clamped / 100);
+    this.persist();
     return clamped;
   }
 
@@ -320,6 +286,7 @@ export class GuildQueue {
       throw new Error("Loop mode must be off, track, or queue.");
     }
     this.loopMode = mode;
+    this.persist();
     return mode;
   }
 
@@ -328,56 +295,27 @@ export class GuildQueue {
       const j = Math.floor(Math.random() * (i + 1));
       [this.tracks[i], this.tracks[j]] = [this.tracks[j], this.tracks[i]];
     }
+    this.persist();
     return this.tracks.length;
   }
 
-  destroy() {
+  destroy(preserve = false) {
     if (this.destroyed) return;
+    if (preserve && (this.current || this.tracks.length)) this.persist();
+    else if (!preserve) this.manager.clear(this.guildId);
+    clearTimeout(this.emptyTimer);
+    this.manager.jobs.cancel(this.guildId);
     this.destroyed = true;
     this.clearIdleTimer();
     this.cleanupActiveStream();
     this.tracks = [];
     this.current = null;
-    try {
-      this.player.stop(true);
-    } catch {}
-    if (this.connection && this.connection.state.status !== VoiceConnectionStatus.Destroyed) {
+    if (this.connection && this.connection.state.status !== 'destroyed') {
       try {
         this.connection.destroy();
       } catch {}
     }
     this.connection = null;
-    this.manager.delete(this.guildId);
-  }
-}
-
-export class MusicManager {
-  constructor() {
-    this.queues = new Map();
-  }
-
-  get(guildId) {
-    return this.queues.get(guildId) ?? null;
-  }
-
-  getOrCreate(guildId, textChannel) {
-    let queue = this.queues.get(guildId);
-    if (!queue) {
-      queue = new GuildQueue(this, guildId, textChannel);
-      this.queues.set(guildId, queue);
-    } else if (textChannel) {
-      queue.textChannel = textChannel;
-    }
-    return queue;
-  }
-
-  delete(guildId) {
-    this.queues.delete(guildId);
-  }
-
-  destroyAll() {
-    for (const queue of [...this.queues.values()]) {
-      queue.destroy();
-    }
+    if (this.manager.get(this.guildId) === this) this.manager.queues.delete(this.guildId);
   }
 }

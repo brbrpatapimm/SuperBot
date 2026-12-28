@@ -1,0 +1,52 @@
+import http from 'node:http';
+import { setTimeout as wait } from 'node:timers/promises';
+import { config } from './config.js';
+import { checkAudio, streams, searches } from './youtube.js';
+
+export function monitor(client, music) {
+  let audio = false;
+  const probe = async () => { audio = await checkAudio(); };
+  void probe();
+  const checks = setInterval(probe, 60000);
+  const checkpoint = setInterval(() => music.checkpoint(), 15000);
+  const server = http.createServer((req, res) => {
+    const live = req.url === '/health/live';
+    if (!live && !['/', '/health', '/health/ready'].includes(req.url)) {
+      res.writeHead(404).end();
+      return;
+    }
+    const ready = !music.closing && (live || (client.isReady() && audio && !music.failed.size));
+    res.writeHead(ready ? 200 : 503, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({
+      status: ready ? 'ok' : 'unavailable', audio, discord: client.isReady(),
+      storage: !music.failed.size, queues: music.queues.size, streams: streams.used,
+      searches: searches.used, rss: process.memoryUsage().rss, cpu: process.cpuUsage(),
+      uptimeSec: Math.round(process.uptime())
+    }));
+  });
+  server.on('error', err => {
+    console.error('[health]', err.code);
+    void shutdown(1);
+  });
+  if (config.port) server.listen(config.port, '0.0.0.0');
+
+  async function shutdown(code = 0) {
+    if (music.closing) return;
+    process.exitCode = code;
+    const limit = setTimeout(() => process.exit(1), 15000);
+    limit.unref();
+    clearInterval(checks);
+    clearInterval(checkpoint);
+    if (server.listening) server.close();
+    try {
+      await music.close();
+      await client.destroy();
+      for (let n = 0; n < 80 && (streams.used || searches.used); n++) await wait(100);
+      if (streams.used || searches.used || music.failed.size) process.exitCode = 1;
+    } catch (err) {
+      console.error('[shutdown]', err.name);
+      process.exitCode = 1;
+    }
+  }
+  return shutdown;
+}

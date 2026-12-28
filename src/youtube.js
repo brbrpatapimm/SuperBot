@@ -1,4 +1,9 @@
-import { execFileSync, spawn } from "node:child_process";
+import { execFile } from 'node:child_process';
+import { setTimeout as wait } from 'node:timers/promises';
+import { promisify } from 'node:util';
+import { Slots } from './sessions.js';
+import { openPipeline } from './pipeline.js';
+const execute = promisify(execFile);
 import { config } from "./config.js";
 
 const YOUTUBE_HOSTS = new Set([
@@ -10,12 +15,14 @@ const YOUTUBE_HOSTS = new Set([
 ]);
 
 let cachedFfmpegPath = null;
+export const searches = new Slots(config.maxSearches);
+export const streams = new Slots(config.maxStreams);
 
 export function isYouTubeUrl(input) {
   try {
     const parsed = new URL(input.trim());
     if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return false;
-    return YOUTUBE_HOSTS.has(parsed.hostname.toLowerCase());
+    return !parsed.username && !parsed.password && !parsed.port && YOUTUBE_HOSTS.has(parsed.hostname.toLowerCase());
   } catch {
     return false;
   }
@@ -34,7 +41,7 @@ export async function resolveFfmpegPath() {
   }
 
   try {
-    execFileSync("ffmpeg", ["-version"], { stdio: "ignore", timeout: 4_000 });
+    await execute('ffmpeg', ['-version'], { windowsHide: true, timeout: 4000 });
     cachedFfmpegPath = "ffmpeg";
     return cachedFfmpegPath;
   } catch {
@@ -57,68 +64,32 @@ export async function resolveFfmpegPath() {
   );
 }
 
-function appendBounded(current, chunk, maxLen = 1024) {
-  const next = current + chunk.toString("utf8");
-  return next.length > maxLen ? next.slice(next.length - maxLen) : next;
+async function runYtDlpJson(args, signal) {
+  signal?.throwIfAborted();
+  const release = searches.take();
+  try {
+    const { stdout } = await execute(config.ytDlpPath, ['--ignore-config', ...args], {
+      signal, timeout: 20_000, maxBuffer: 4 * 1024 * 1024, windowsHide: true, killSignal: 'SIGKILL'
+    });
+    return JSON.parse(stdout);
+  } catch (err) {
+    signal?.throwIfAborted();
+    if (err.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') throw Error('Track metadata exceeded the size limit.');
+    if (err.killed) throw Error('The search timed out.');
+    throw Error('Could not read YouTube metadata. Check yt-dlp and the source.');
+  } finally { release(); }
 }
 
-function runYtDlpJson(args, timeoutMs = 20_000) {
-  return new Promise((resolve, reject) => {
-    const proc = spawn(config.ytDlpPath, args, {
-      stdio: ["ignore", "pipe", "pipe"],
-      windowsHide: true,
-    });
-
-    const stdoutChunks = [];
-    let stderrText = "";
-    let finished = false;
-
-    const timer = setTimeout(() => {
-      if (finished) return;
-      finished = true;
-      proc.kill("SIGKILL");
-      reject(new Error("YouTube lookup timed out."));
-    }, timeoutMs);
-
-    proc.stdout.on("data", (chunk) => stdoutChunks.push(chunk));
-    proc.stderr.on("data", (chunk) => {
-      stderrText = appendBounded(stderrText, chunk);
-    });
-
-    proc.on("error", (err) => {
-      if (finished) return;
-      finished = true;
-      clearTimeout(timer);
-      if (err.code === "ENOENT") {
-        reject(
-          new Error(
-            `yt-dlp was not found at ${config.ytDlpPath}. Install yt-dlp or set YT_DLP_PATH in .env.`
-          )
-        );
-        return;
-      }
-      reject(new Error(`Failed to run yt-dlp: ${err.message}`));
-    });
-
-    proc.on("close", (code) => {
-      if (finished) return;
-      finished = true;
-      clearTimeout(timer);
-
-      if (code !== 0) {
-        const detail = stderrText.trim().split("\n").pop() || `exit code ${code}`;
-        reject(new Error(`yt-dlp failed to read track metadata: ${detail}`));
-        return;
-      }
-
-      try {
-        const raw = Buffer.concat(stdoutChunks).toString("utf8");
-        resolve(JSON.parse(raw));
-      } catch {
-        reject(new Error("yt-dlp returned invalid JSON metadata."));
-      }
-    });
-  });
+export async function checkAudio() {
+  const opts = { timeout: 5000, windowsHide: true, killSignal: 'SIGKILL' };
+  try {
+    const binary = await resolveFfmpegPath();
+    await Promise.all([execute(binary, ['-version'], opts), execute(config.ytDlpPath, ['--version'], opts)]);
+    return true;
+  } catch {
+    cachedFfmpegPath = null;
+    return false;
+  }
 }
 
 function normalizeYouTubeEntry(entry, requestedBy) {
@@ -154,7 +125,7 @@ function normalizeYouTubeEntry(entry, requestedBy) {
   };
 }
 
-export async function resolveYouTube(input, requestedBy, maxTracks = config.maxQueueSize) {
+export async function resolveYouTube(input, requestedBy, maxTracks = config.maxQueueSize, signal) {
   const trimmed = input.trim();
   if (!trimmed) {
     throw new Error("Enter a song title or a YouTube/Spotify URL.");
@@ -176,7 +147,7 @@ export async function resolveYouTube(input, requestedBy, maxTracks = config.maxQ
     String(limit),
     "--",
     target,
-  ]);
+  ], signal);
 
   const rawEntries = Array.isArray(data?.entries) ? data.entries : [data];
   const tracks = [];
@@ -194,127 +165,13 @@ export async function resolveYouTube(input, requestedBy, maxTracks = config.maxQ
   return { label, tracks };
 }
 
-export async function spawnAudioPipeline(videoUrl) {
-  if (!isYouTubeUrl(videoUrl)) {
-    throw new Error("Audio URL is not a valid YouTube link.");
+export async function spawnAudioPipeline(videoUrl, options = {}) {
+  if (!isYouTubeUrl(videoUrl)) throw Error('Invalid audio URL.');
+  const binary = await resolveFfmpegPath();
+  // Give a previous stream time to exit after /skip before rejecting a full pool.
+  for (let n = 0; n < 40 && streams.used >= streams.limit; n++) {
+    await wait(50, undefined, { signal: options.signal });
   }
-
-  const ffmpegBin = await resolveFfmpegPath();
-
-  const ytDlp = spawn(
-    config.ytDlpPath,
-    [
-      "-f",
-      "bestaudio/best",
-      "--no-playlist",
-      "--no-warnings",
-      "-o",
-      "-",
-      "--",
-      videoUrl,
-    ],
-    {
-      stdio: ["ignore", "pipe", "pipe"],
-      windowsHide: true,
-    }
-  );
-
-  const ffmpeg = spawn(
-    ffmpegBin,
-    [
-      "-loglevel",
-      "error",
-      "-i",
-      "pipe:0",
-      "-analyzeduration",
-      "0",
-      "-f",
-      "s16le",
-      "-ar",
-      "48000",
-      "-ac",
-      "2",
-      "pipe:1",
-    ],
-    {
-      stdio: ["pipe", "pipe", "pipe"],
-      windowsHide: true,
-    }
-  );
-
-  let ytErr = "";
-  let ffErr = "";
-  let cleaned = false;
-
-  ytDlp.stderr.on("data", (chunk) => {
-    ytErr = appendBounded(ytErr, chunk);
-  });
-  ffmpeg.stderr.on("data", (chunk) => {
-    ffErr = appendBounded(ffErr, chunk);
-  });
-
-  // Ignore EPIPE when skip or stop closes the pipe early.
-  ffmpeg.stdin.on("error", () => {});
-  ytDlp.stdout.on("error", () => {});
-
-  ytDlp.stdout.pipe(ffmpeg.stdin);
-
-  const cleanup = () => {
-    if (cleaned) return;
-    cleaned = true;
-    try {
-      ytDlp.stdout.unpipe(ffmpeg.stdin);
-    } catch {}
-    try {
-      ffmpeg.stdin.destroy();
-    } catch {}
-    try {
-      ffmpeg.stdout.destroy();
-    } catch {}
-    if (!ytDlp.killed) {
-      try {
-        ytDlp.kill("SIGTERM");
-      } catch {}
-    }
-    if (!ffmpeg.killed) {
-      try {
-        ffmpeg.kill("SIGTERM");
-      } catch {}
-    }
-    setTimeout(() => {
-      try {
-        if (ytDlp.exitCode === null) ytDlp.kill("SIGKILL");
-      } catch {}
-      try {
-        if (ffmpeg.exitCode === null) ffmpeg.kill("SIGKILL");
-      } catch {}
-    }, 1500).unref();
-  };
-
-  ytDlp.on("error", (err) => {
-    console.error(`[yt-dlp] spawn error: ${err.message}`);
-    cleanup();
-  });
-
-  ffmpeg.on("error", (err) => {
-    console.error(`[ffmpeg] spawn error: ${err.message}`);
-    cleanup();
-  });
-
-  ytDlp.on("close", (code) => {
-    if (code && code !== 0 && !cleaned) {
-      const line = ytErr.trim().split("\n").pop();
-      if (line) console.warn(`[yt-dlp] exit ${code}: ${line}`);
-    }
-  });
-
-  ffmpeg.on("close", (code) => {
-    if (code && code !== 0 && !cleaned) {
-      const line = ffErr.trim().split("\n").pop();
-      if (line) console.warn(`[ffmpeg] exit ${code}: ${line}`);
-    }
-    cleanup();
-  });
-
-  return { stream: ffmpeg.stdout, cleanup };
+  options.signal?.throwIfAborted();
+  return openPipeline(config.ytDlpPath, binary, videoUrl, streams, options);
 }
