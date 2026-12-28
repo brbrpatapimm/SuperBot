@@ -169,7 +169,7 @@ export function openPipeline(source, decoder, url, slots, {
       failed();
     });
     proc.stdout.on('error', failed);
-    if (output) proc.stdout.pipe(output.stdin, { end: false });
+    if (output?.stdin) proc.stdout.pipe(output.stdin, { end: false });
     proc.once('close', code => {
       children.delete(proc);
       if (closed) {
@@ -179,7 +179,7 @@ export function openPipeline(source, decoder, url, slots, {
       if (code !== 0) {
         const line = stderrTail.trim().split('\n').pop();
         if (!started && clientIndex + 1 < clients.length && RETRYABLE_YTDLP_ERROR.test(stderrTail)) {
-          if (output) proc.stdout.unpipe(output.stdin);
+          if (output?.stdin) proc.stdout.unpipe(output.stdin);
           const nextClient = resolveClientSpec(clients[++clientIndex], sourceArgs);
           last = Date.now();
           onLog(`[yt-dlp] retrying with ${nextClient.name ?? 'default'} after: ${line || `exit ${code}`}`);
@@ -201,7 +201,7 @@ export function openPipeline(source, decoder, url, slots, {
         if (line) onLog(`[yt-dlp] exit ${code}: ${line}`);
         return failed();
       }
-      if (output && !output.stdin?.destroyed) output.stdin.end();
+      if (output?.stdin && !output.stdin.destroyed) output.stdin.end();
       if (!children.size) {
         release();
         clearInterval(timer);
@@ -241,6 +241,7 @@ export function openPipeline(source, decoder, url, slots, {
         onLog(`[ffmpeg] direct stream failed (${line || `exit ${code}`}), falling back to yt-dlp pipe`);
         last = Date.now();
         try {
+          output = null;
           input = spawnInput();
           output = spawnOutput(seek, 'pipe:0');
           input.stdout.pipe(output.stdin, { end: false });

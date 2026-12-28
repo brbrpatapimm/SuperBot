@@ -82,3 +82,42 @@ test('GuildQueue retries direct failure via yt-dlp pipe from current position wi
   assert.equal(q.current.title, 'Multo');
   assert.equal(q.consecutiveFailures, 0);
 });
+
+test('direct stream pre-byte fallback works when direct ffmpeg has null stdin', () => {
+  const slots = new Slots(1);
+  const calls = [];
+  const fails = [];
+  const launch = (bin, args, opts) => {
+    const proc = Object.assign(new EventEmitter(), {
+      stdin: opts?.stdio?.[0] === 'ignore' ? null : new PassThrough(),
+      stdout: new PassThrough(),
+      stderr: new PassThrough(),
+      kill() { this.emit('close', null); },
+    });
+    calls.push({ bin, args, opts, proc });
+    return proc;
+  };
+  const pipe = openPipeline('yt-dlp', 'ffmpeg', 'https://youtu.be/tGv7CUutzqU', slots, {
+    launch,
+    directUrl: 'https://rr1.googlevideo.com/videoplayback?id=test',
+    prebufferBytes: 4,
+    prebufferMs: 500,
+    playerClients: [{ client: 'ios_producer', sourceArgs: [] }],
+    onLog: () => {},
+    fail: info => fails.push(info),
+  });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].proc.stdin, null);
+
+  calls[0].proc.stderr.write('HTTP error 403 Forbidden\n');
+  calls[0].proc.emit('close', 1);
+
+  assert.equal(fails.length, 0);
+  assert.equal(pipe.isDirect(), false);
+  assert.equal(calls.length, 3);
+  assert.equal(calls[1].bin, 'yt-dlp');
+  assert.equal(calls[2].bin, 'ffmpeg');
+  assert.ok(calls[2].proc.stdin);
+
+  pipe.cleanup();
+});

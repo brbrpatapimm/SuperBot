@@ -53,6 +53,7 @@ export class GuildQueue {
     });
     this.player.on('error', err => {
       if (!this.attempt || (err.resource && err.resource !== this.activeResource)) return;
+      console.warn(`[play] ${this.guildId} player error: ${err?.message ?? err}`);
       if (this.attempt.usedDirect && !this.attempt.retriedDirect) {
         this.retryDirectFallback(this.attempt);
         return;
