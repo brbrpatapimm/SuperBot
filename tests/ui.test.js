@@ -81,15 +81,26 @@ test("help payload switches categories via select menu", () => {
   assert.equal(modal.components[0].components[0].value, "72");
 });
 
-test("queue pagination components enable/disable Prev, Next, Shuffle accurately", () => {
+test("queue pagination components enable/disable Prev, Next, Shuffle accurately and never duplicate custom_ids", () => {
+  for (const saved of [false, true]) {
+    const empty = buildQueueComponents({ tracks: [] }, 1, { saved })[0].toJSON().components;
+    assert.equal(new Set(empty.map((c) => c.custom_id)).size, empty.length);
+    assert.equal(empty[0].disabled, true);
+    assert.equal(empty[1].label, "1 / 1");
+    assert.equal(empty[2].disabled, true);
+    assert.equal(empty[4].disabled, true);
+  }
+
   const q = { tracks: Array.from({ length: 12 }, (_, i) => ({ title: `T${i}` })) };
   const p1 = buildQueueComponents(q, 1)[0].toJSON().components;
+  assert.equal(new Set(p1.map((c) => c.custom_id)).size, p1.length);
   assert.equal(p1[0].disabled, true);
   assert.equal(p1[1].label, "1 / 2");
   assert.equal(p1[2].disabled, false);
   assert.equal(p1[4].disabled, false);
 
   const p2 = buildQueueComponents(q, 2, { saved: true })[0].toJSON().components;
+  assert.equal(new Set(p2.map((c) => c.custom_id)).size, p2.length);
   assert.equal(p2[0].disabled, false);
   assert.equal(p2[2].disabled, true);
   assert.equal(p2[4].disabled, true);

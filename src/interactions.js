@@ -107,7 +107,7 @@ export async function handleComponentInteraction(interaction, music) {
     if (!interaction.isButton()) return false;
     const { action, arg } = parseButtonId(customId);
 
-    if (action === "qs" || action === "qs_refresh") {
+    if (action === "qs" || action === "qs_prev" || action === "qs_next" || action === "qs_refresh") {
       const state = music.saved.get(id);
       if (!state) {
         await interaction.update({ content: "Saved session is no longer available.", embeds: [], components: [] });
@@ -117,7 +117,7 @@ export async function handleComponentInteraction(interaction, music) {
       return true;
     }
 
-    if (action === "q" || action === "q_refresh") {
+    if (action === "q" || action === "q_prev" || action === "q_next" || action === "q_refresh") {
       if (!queue || (!queue.current && queue.tracks.length === 0)) {
         const saved = music.saved.get(id);
         if (saved) {

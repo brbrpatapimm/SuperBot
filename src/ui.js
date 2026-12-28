@@ -229,7 +229,7 @@ export function buildQueueComponents(queue, page, { saved = false } = {}) {
   const prefix = saved ? "sb:qs" : "sb:q";
   const row = new ActionRowBuilder().addComponents(
     new ButtonBuilder()
-      .setCustomId(`${prefix}:${Math.max(1, clamped - 1)}`)
+      .setCustomId(`${prefix}_prev:${Math.max(1, clamped - 1)}`)
       .setLabel("Prev")
       .setStyle(ButtonStyle.Secondary)
       .setDisabled(clamped <= 1),
@@ -239,7 +239,7 @@ export function buildQueueComponents(queue, page, { saved = false } = {}) {
       .setStyle(ButtonStyle.Secondary)
       .setDisabled(true),
     new ButtonBuilder()
-      .setCustomId(`${prefix}:${Math.min(pages, clamped + 1)}`)
+      .setCustomId(`${prefix}_next:${Math.min(pages, clamped + 1)}`)
       .setLabel("Next")
       .setStyle(ButtonStyle.Secondary)
       .setDisabled(clamped >= pages),
