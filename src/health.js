@@ -9,12 +9,17 @@ export function monitor(client, music) {
   const probe = async () => { audio = await checkAudio(); };
   // Skip periodic yt-dlp --version subprocess spawns when no HTTP health endpoint is enabled.
   let checks = null;
+  let warmup = null;
   if (config.port) {
     void probe();
     checks = setInterval(probe, 300_000);
   } else {
-    void resolveYtDlp().catch(() => {});
-    void resolveFfmpegPath().catch(() => {});
+    // Defer pre-warm slightly so Discord login and recovery do not spike CPU together.
+    warmup = setTimeout(() => {
+      void resolveYtDlp().catch(() => {});
+      void resolveFfmpegPath().catch(() => {});
+    }, 5000);
+    warmup.unref();
   }
   const checkpoint = setInterval(() => music.checkpoint(), 15000);
   const server = http.createServer((req, res) => {
@@ -44,6 +49,7 @@ export function monitor(client, music) {
     process.exitCode = code;
     const limit = setTimeout(() => process.exit(1), 15000);
     if (checks) clearInterval(checks);
+    if (warmup) clearTimeout(warmup);
     clearInterval(checkpoint);
     if (server.listening) {
       server.close();

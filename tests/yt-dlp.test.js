@@ -1,7 +1,9 @@
 import assert from 'node:assert/strict';
+import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import os from 'node:os';
 import path from 'node:path';
 import test from 'node:test';
-import { getYtDlpAsset, getYtDlpCachePath, parseSha256Sum } from '../src/yt-dlp.js';
+import { getYtDlpAsset, getYtDlpCachePath, parseSha256Sum, readYtDlpProbeCache, writeYtDlpProbeCache } from '../src/yt-dlp.js';
 import { extractFirstSearchVideo, extractYouTubeVideoId, parseYouTubeDurationText } from '../src/youtube.js';
 
 test('getYtDlpAsset maps supported platforms', () => {
@@ -72,4 +74,22 @@ test('parseYouTubeDurationText and extractFirstSearchVideo parse lightweight met
   assert.equal(track.artist, 'Rick Astley');
   assert.equal(track.durationSec, 214);
   assert.equal(track.url, 'https://www.youtube.com/watch?v=dQw4w9WgXcQ');
+});
+
+test('yt-dlp probe cache validates file metadata and nodePath', async t => {
+  const dir = await mkdtemp(path.join(os.tmpdir(), 'superbot-probe-'));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const bin = path.join(dir, 'yt-dlp');
+  const cacheFile = path.join(dir, 'yt-dlp-probe.json');
+  await writeFile(bin, 'dummy-binary');
+
+  assert.equal(await readYtDlpProbeCache(cacheFile, 'node-a'), null);
+  assert.equal(await writeYtDlpProbeCache({ path: bin, args: ['--js-runtimes', 'node:a'] }, cacheFile, 'node-a'), true);
+
+  const hit = await readYtDlpProbeCache(cacheFile, 'node-a');
+  assert.deepEqual(hit, { path: bin, args: ['--js-runtimes', 'node:a'] });
+  assert.equal(await readYtDlpProbeCache(cacheFile, 'node-b'), null);
+
+  await writeFile(bin, 'updated-binary-content');
+  assert.equal(await readYtDlpProbeCache(cacheFile, 'node-a'), null);
 });

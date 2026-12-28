@@ -1,7 +1,7 @@
 import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { createWriteStream } from 'node:fs';
-import { chmod, mkdir, rename, rm, stat } from 'node:fs/promises';
+import { chmod, mkdir, readFile, rename, rm, stat, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { Readable, Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
@@ -44,6 +44,45 @@ export function getYtDlpCachePath(asset = getYtDlpAsset()) {
     ? path.dirname(config.queueDb)
     : 'data';
   return path.resolve(dbDir, 'bin', asset);
+}
+
+export function getYtDlpProbeCachePath() {
+  const dbDir = config.queueDb && config.queueDb !== ':memory:'
+    ? path.dirname(config.queueDb)
+    : 'data';
+  return path.resolve(dbDir, 'bin', 'yt-dlp-probe.json');
+}
+
+export async function readYtDlpProbeCache(cacheFile = getYtDlpProbeCachePath(), nodePath = process.execPath) {
+  try {
+    const raw = JSON.parse(await readFile(cacheFile, 'utf8'));
+    if (!raw || typeof raw.path !== 'string' || !Array.isArray(raw.args)) return null;
+    if (raw.nodePath !== nodePath) return null;
+    if (!Number.isFinite(raw.size) || !Number.isFinite(raw.mtimeMs)) return null;
+    const info = await stat(raw.path);
+    if (!info.isFile() || info.size !== raw.size || info.mtimeMs !== raw.mtimeMs) return null;
+    return { path: raw.path, args: raw.args.filter(a => typeof a === 'string') };
+  } catch {
+    return null;
+  }
+}
+
+export async function writeYtDlpProbeCache(result, cacheFile = getYtDlpProbeCachePath(), nodePath = process.execPath) {
+  try {
+    const info = await stat(result.path);
+    if (!info.isFile() || info.size <= 0) return false;
+    await mkdir(path.dirname(cacheFile), { recursive: true });
+    await writeFile(cacheFile, JSON.stringify({
+      path: result.path,
+      args: result.args,
+      size: info.size,
+      mtimeMs: info.mtimeMs,
+      nodePath,
+    }));
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 export function parseSha256Sum(text, asset) {
@@ -228,6 +267,7 @@ async function downloadYtDlp(candidates) {
     try {
       const bytes = await downloadWithRetry(dest, asset, base, expectedHash);
       const result = await probeBinary(dest);
+      await writeYtDlpProbeCache(result);
       const mb = (bytes / (1024 * 1024)).toFixed(1);
       const elapsed = ((Date.now() - startedAt) / 1000).toFixed(1);
       console.log(`[yt-dlp] downloaded ${asset} (${tag}, ${mb} MiB in ${elapsed}s) to ${dest}`);
@@ -264,6 +304,14 @@ export async function resolveYtDlp({ autoDownload = true } = {}) {
   const configured = config.ytDlpPath;
   const isDefault = configured === 'yt-dlp';
 
+  if (isDefault) {
+    const persisted = await readYtDlpProbeCache();
+    if (persisted) {
+      cached = persisted;
+      return cached;
+    }
+  }
+
   try {
     cached = await probeBinary(configured);
     return cached;
@@ -285,6 +333,7 @@ export async function resolveYtDlp({ autoDownload = true } = {}) {
       const info = await stat(dest);
       if (info.isFile() && info.size > 0) {
         cached = await probeBinary(dest);
+        await writeYtDlpProbeCache(cached);
         return cached;
       }
     } catch {

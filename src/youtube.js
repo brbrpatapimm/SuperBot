@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { stat } from 'node:fs/promises';
 import { setTimeout as wait } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { Slots } from './sessions.js';
@@ -67,20 +68,23 @@ export async function resolveFfmpegPath() {
   }
 
   try {
-    await execute('ffmpeg', ['-version'], { windowsHide: true, timeout: 4000 });
-    cachedFfmpegPath = "ffmpeg";
-    return cachedFfmpegPath;
-  } catch {
-    // Fall back to ffmpeg-static when system ffmpeg is unavailable.
-  }
-
-  try {
     const mod = await import("ffmpeg-static");
     const bin = mod.default ?? mod;
     if (typeof bin === "string" && bin.length > 0) {
-      cachedFfmpegPath = bin;
-      return cachedFfmpegPath;
+      const info = await stat(bin);
+      if (info.isFile() && info.size > 0) {
+        cachedFfmpegPath = bin;
+        return cachedFfmpegPath;
+      }
     }
+  } catch {
+    // Fall back to system ffmpeg when ffmpeg-static is missing.
+  }
+
+  try {
+    await execute('ffmpeg', ['-version'], { windowsHide: true, timeout: 4000 });
+    cachedFfmpegPath = "ffmpeg";
+    return cachedFfmpegPath;
   } catch {
     // Fall through to report a setup error below.
   }
