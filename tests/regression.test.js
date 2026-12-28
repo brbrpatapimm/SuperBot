@@ -357,6 +357,10 @@ test('pipeline skips default sourceArgs for client override and passes fast ffmp
   assert.ok(calls[1].args.includes('128k'));
   assert.ok(calls[1].args.includes('-analyzeduration'));
   assert.ok(calls[1].args.includes('0'));
+  assert.ok(calls[1].args.includes('libopus'));
+  assert.ok(calls[1].args.includes('ogg'));
+  assert.equal(pipe.outputFormat, 'ogg-opus');
+  assert.equal(pipe.stream.readableHighWaterMark, 128 * 1024);
 
   children[0].stderr.write('HTTP Error 403: Forbidden\n');
   children[0].emit('close', 1);
@@ -372,6 +376,41 @@ test('pipeline skips default sourceArgs for client override and passes fast ffmp
   assert.equal(firstChunks, 1);
   pipe.cleanup();
   assert.equal(slots.used, 0);
+});
+
+test('pipeline applies logarithmic volume filter only when volume differs from 100%', () => {
+  const slots = new Slots(1);
+  const calls = [];
+  const p1 = openPipeline('yt-dlp', 'ffmpeg', 'https://youtu.be/QLJSDPC9Wks', slots, {
+    launch: (bin, args) => {
+      const p = Object.assign(new EventEmitter(), {
+        stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
+        kill() { this.emit('close', null); }
+      });
+      calls.push({ bin, args });
+      return p;
+    },
+    volume: 50,
+  });
+  const afIndex = calls[1].args.indexOf('-af');
+  assert.notEqual(afIndex, -1);
+  assert.equal(calls[1].args[afIndex + 1], `volume=${Math.pow(0.5, 1.660964).toFixed(3)}`);
+  p1.cleanup();
+
+  const calls2 = [];
+  const p2 = openPipeline('yt-dlp', 'ffmpeg', 'https://youtu.be/QLJSDPC9Wks', slots, {
+    launch: (bin, args) => {
+      const p = Object.assign(new EventEmitter(), {
+        stdin: new PassThrough(), stdout: new PassThrough(), stderr: new PassThrough(),
+        kill() { this.emit('close', null); }
+      });
+      calls2.push({ bin, args });
+      return p;
+    },
+    volume: 100,
+  });
+  assert.equal(calls2[1].args.indexOf('-af'), -1);
+  p2.cleanup();
 });
 
 test('failed fresh attach does not cancel queued reservation in same guild', async t => {

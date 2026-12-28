@@ -214,8 +214,10 @@ export class GuildQueue {
     if (this.destroyed) return;
     if (!track.url) throw new Error(`Missing audio URL for "${track.title}".`);
 
-    const { stream, cleanup } = await spawnAudioPipeline(track.url, {
-      signal, offset: this.offset,
+    const { stream, cleanup, outputFormat } = await spawnAudioPipeline(track.url, {
+      signal,
+      offset: this.offset,
+      volume: this.volume,
       paused: () => this.paused || this.player.state.status === AudioPlayerStatus.AutoPaused,
       onFirstChunk: () => {
         if (attempt.startedAt && attempt.firstAudioMs == null) {
@@ -230,11 +232,12 @@ export class GuildQueue {
     }
 
     this.activeCleanup = cleanup;
+    const isOggOpus = outputFormat === 'ogg-opus';
     const resource = createAudioResource(stream, {
-      inputType: StreamType.Raw,
-      inlineVolume: true,
+      inputType: isOggOpus ? StreamType.OggOpus : StreamType.Raw,
+      inlineVolume: !isOggOpus,
     });
-    resource.volume?.setVolumeLogarithmic(this.volume / 100);
+    if (!isOggOpus) resource.volume?.setVolumeLogarithmic(this.volume / 100);
     this.activeResource = resource;
 
     this.player.play(resource);

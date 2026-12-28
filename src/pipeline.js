@@ -19,6 +19,32 @@ function resolveClientSpec(entry, defaultSourceArgs) {
   return { name: null, args: defaultSourceArgs };
 }
 
+function buildDecoderArgs(seek, outputFormat, volume) {
+  const base = ['-loglevel', 'error', '-probesize', '128k', '-analyzeduration', '0', '-i', 'pipe:0', ...seek, '-vn'];
+  const clamped = Math.min(150, Math.max(1, Math.round(Number(volume) || 100)));
+  if (outputFormat === 'ogg-opus') {
+    const filter = clamped === 100
+      ? []
+      : ['-af', `volume=${Math.pow(clamped / 100, 1.660964).toFixed(3)}`];
+    return [
+      ...base,
+      ...filter,
+      '-ar', '48000',
+      '-ac', '2',
+      '-c:a', 'libopus',
+      '-b:a', '96k',
+      '-vbr', 'on',
+      '-compression_level', '5',
+      '-frame_duration', '20',
+      '-application', 'audio',
+      '-f', 'ogg',
+      '-page_duration', '20000',
+      'pipe:1'
+    ];
+  }
+  return [...base, '-f', 's16le', '-ar', '48000', '-ac', '2', 'pipe:1'];
+}
+
 function buildSourceArgs(url, sourceArgs, clientName) {
   const clientArgs = clientName ? ['--extractor-args', `youtube:player_client=${clientName}`] : [];
   return [
@@ -42,6 +68,9 @@ export function openPipeline(source, decoder, url, slots, {
   sourceArgs = [],
   playerClients = [],
   retryDelayMs = 1000,
+  volume = 100,
+  outputFormat = 'ogg-opus',
+  highWaterMark = outputFormat === 'ogg-opus' ? 128 * 1024 : 256 * 1024,
   onFirstChunk = null,
   onLog = message => console.warn(message)
 } = {}) {
@@ -59,6 +88,7 @@ export function openPipeline(source, decoder, url, slots, {
   let input;
   let output;
   const stream = new Transform({
+    highWaterMark,
     transform(chunk, encoding, next) {
       if (!started) {
         started = true;
@@ -152,7 +182,7 @@ export function openPipeline(source, decoder, url, slots, {
   }
 
   function spawnOutput(seek) {
-    const proc = launch(decoder, ['-loglevel', 'error', '-probesize', '128k', '-analyzeduration', '0', '-i', 'pipe:0', ...seek, '-vn', '-f', 's16le', '-ar', '48000', '-ac', '2', 'pipe:1'], { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
+    const proc = launch(decoder, buildDecoderArgs(seek, outputFormat, volume), { windowsHide: true, stdio: ['pipe', 'pipe', 'pipe'] });
     let stderrTail = '';
     children.add(proc);
     proc.stderr?.on('data', chunk => { stderrTail = appendTail(stderrTail, chunk); });
@@ -194,7 +224,7 @@ export function openPipeline(source, decoder, url, slots, {
       else if (Date.now() - last >= (started ? stall : startupLimit)) failed();
     }, interval);
     timer.unref();
-    return { stream, cleanup };
+    return { stream, cleanup, outputFormat };
   } catch (err) {
     cleanup();
     throw err;

@@ -300,7 +300,8 @@ client.on(Events.InteractionCreate, async (interaction) => {
         }
         const level = interaction.options.getInteger("level", true);
         const applied = queue.setVolume(level);
-        await interaction.reply(`Volume set to **${applied}%**.`);
+        const note = queue.activeResource && !queue.activeResource.volume ? ' (applies on the next track)' : '';
+        await interaction.reply(`Volume set to **${applied}%**${note}.`);
         return;
       }
 
