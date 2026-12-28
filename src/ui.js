@@ -206,7 +206,7 @@ export function buildNowPlayingPayload(
     track.artist ? `**${clipText(track.artist, 100)}**` : null,
   ].filter(Boolean);
 
-  const avatarUrl = safeHttpsUrl(track.requestedByAvatar) ?? safeHttpsUrl(track.thumbnail);
+  const coverUrl = safeHttpsUrl(track.thumbnail);
 
   const container = new ContainerBuilder().setAccentColor(accentColor(track, state));
 
@@ -221,14 +221,17 @@ export function buildNowPlayingPayload(
     );
   }
 
-  if (avatarUrl) {
+  if (coverUrl) {
+    const coverDesc = track.artist
+      ? `${clipText(track.title || "Track", 50)} — ${clipText(track.artist, 40)}`
+      : clipText(track.title || "Track artwork", 90);
     container.addSectionComponents(
       new SectionBuilder()
         .addTextDisplayComponents(new TextDisplayBuilder().setContent(headerLines.join("\n")))
         .setThumbnailAccessory(
           new ThumbnailBuilder()
-            .setURL(avatarUrl)
-            .setDescription(`Requested by ${requesterName}`)
+            .setURL(coverUrl)
+            .setDescription(coverDesc)
         )
     );
   } else {

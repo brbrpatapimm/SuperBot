@@ -33,7 +33,7 @@ test("progress bar and loop cycle handle normal and live values", () => {
   assert.equal(buildProgressBar(999, 120, 10), "`━━━━━━━━━●`");
 });
 
-test("now playing payload renders Components V2 Stealth Container with requester avatar and collapsible drawer", () => {
+test("now playing payload renders Components V2 Stealth Container with track artwork and collapsible drawer", () => {
   const queue = {
     current: {
       title: "Kids",
@@ -83,7 +83,8 @@ test("now playing payload renders Components V2 Stealth Container with requester
   assert.equal(sections.length, 2);
   const section = sections[0];
   assert.equal(section.accessory.type, ComponentType.Thumbnail);
-  assert.equal(section.accessory.media.url, "https://cdn.discordapp.com/avatars/123/abc.png");
+  assert.equal(section.accessory.media.url, "https://example.com/art.jpg");
+  assert.equal(section.accessory.description, "Kids — Hindia");
   assert.match(section.components[0].content, /NOW PLAYING · Spotify · LOOP: TRACK/);
   assert.match(section.components[0].content, /Kids/);
 
@@ -97,6 +98,13 @@ test("now playing payload renders Components V2 Stealth Container with requester
   assert.match(previewContent, /#2.*Third Song.*3:05/);
   assert.match(previewContent, /#3.*Fourth Song.*3:30/);
   assert.doesNotMatch(previewContent, /Fifth Song/);
+
+  // Missing track thumbnail omits the artwork accessory instead of falling back to requester avatar.
+  const noArtJson = buildNowPlayingPayload(
+    { ...queue, current: { ...queue.current, thumbnail: null }, tracks: [] },
+    { state: "playing", bannerUrl: "https://example.com/banner.gif" }
+  ).components[0].toJSON();
+  assert.equal(noArtJson.components.filter((c) => c.type === ComponentType.Section).length, 0);
 
   // Empty queue omits the Mini Queue Preview section.
   const emptyQueueJson = buildNowPlayingPayload(
