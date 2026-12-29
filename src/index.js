@@ -91,6 +91,7 @@ async function handlePlay(interaction, queryOverride) {
     if (looksLikeUrl(query) && !isSpotify && !isYouTubeUrl(query)) {
       throw new Error('Unsupported URL. Use a YouTube or Spotify link.');
     }
+    const source = isSpotify ? 'spotify' : 'youtube';
     const resolve = isSpotify ? resolveSpotify : resolveYouTube;
     const hadQueue = Boolean(music.get(id));
     const willPlayNow = !music.get(id)?.current && !music.saved.get(id)?.current;
@@ -98,10 +99,19 @@ async function handlePlay(interaction, queryOverride) {
       prefetchDirectAudioUrl(query);
     }
     // Resolve metadata, prefetch direct audio URL, and join voice in parallel.
-    const resolveTask = resolve(query, by, remaining, job.signal).then(res => {
-      if (willPlayNow && res?.tracks?.[0]?.url) prefetchDirectAudioUrl(res.tracks[0].url);
-      return res;
-    });
+    const resolveStartedAt = Date.now();
+    const resolveTask = resolve(query, by, remaining, job.signal).then(
+      res => {
+        console.log(`[play] ${id} resolve=${source} tracks=${res?.tracks?.length ?? 0} ${Date.now() - resolveStartedAt}ms`);
+        if (willPlayNow && res?.tracks?.[0]?.url) prefetchDirectAudioUrl(res.tracks[0].url);
+        return res;
+      },
+      err => {
+        const detail = err?.name === 'AbortError' ? 'aborted' : (err?.message ?? err?.name ?? 'unknown');
+        console.warn(`[play] ${id} resolve=${source} failed ${Date.now() - resolveStartedAt}ms: ${String(detail).slice(0, 200)}`);
+        throw err;
+      }
+    );
     const [resolveOutcome, attachOutcome] = await Promise.allSettled([
       resolveTask,
       music.attach(job, memberChannel, interaction.channel, valid),

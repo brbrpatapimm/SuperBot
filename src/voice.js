@@ -9,6 +9,7 @@ export async function connectVoice(queue, channel) {
     return;
   }
   queue.voiceChannelId = channel.id;
+  const startedAt = Date.now();
   try {
     const connection = joinVoiceChannel({
       channelId: channel.id, guildId: channel.guild.id,
@@ -28,7 +29,10 @@ export async function connectVoice(queue, channel) {
             return;
           } catch { /* Try again while the queue owns this connection. */ }
         }
-        if (!queue.destroyed) queue.destroy(true);
+        if (!queue.destroyed) {
+          console.warn(`[voice] ${queue.guildId} reconnect failed after 3 attempts, destroying`);
+          queue.destroy(true);
+        }
       } finally {
         reconnecting = false;
       }
@@ -41,10 +45,11 @@ export async function connectVoice(queue, channel) {
     connection.on(Status.Destroyed, () => queue.destroy(true));
     connection.subscribe(queue.player);
     await entersState(connection, Status.Ready, 15000);
+    console.log(`[voice] ${queue.guildId} connected=${Date.now() - startedAt}ms`);
   } catch (err) {
     const status = queue.connection?.state?.status ?? 'none';
     const detail = err?.code ?? err?.message ?? err?.name ?? 'unknown';
-    console.warn(`[voice] ${queue.guildId} connect failed (status=${status}): ${String(detail).slice(0, 200)}`);
+    console.warn(`[voice] ${queue.guildId} connect failed in ${Date.now() - startedAt}ms (status=${status}): ${String(detail).slice(0, 200)}`);
     queue.destroy(true, { cancelJobs: false });
     throw Error('Could not join voice. Check the Connect and Speak permissions.');
   }

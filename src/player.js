@@ -276,12 +276,14 @@ export class GuildQueue {
     this.playTrack(this.current, nextAttempt).catch(error => {
       if (this.attempt !== nextAttempt) return;
       if (error.code === 'BUSY') {
+        console.warn(`[play] ${this.guildId} direct fallback busy`);
         this.safeSend('All audio slots are busy. Use /resume to retry.');
         this.paused = true;
         this.cleanupActiveStream();
         this.persist();
         return;
       }
+      console.warn(`[play] ${this.guildId} direct fallback failed: ${String(error?.message ?? error).slice(0, 200)}`);
       this.finish('error');
     });
     return true;
@@ -301,12 +303,14 @@ export class GuildQueue {
     this.playTrack(this.current, attempt).catch(error => {
       if (this.attempt !== attempt) return;
       if (error.code === 'BUSY') {
+        console.warn(`[play] ${this.guildId} audio slots busy`);
         this.safeSend('All audio slots are busy. Use /resume to retry.');
         this.paused = true;
         this.cleanupActiveStream();
         this.persist();
         return;
       }
+      console.warn(`[play] ${this.guildId} playNext failed: ${String(error?.message ?? error).slice(0, 200)}`);
       this.finish('error');
     });
   }

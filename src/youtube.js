@@ -431,6 +431,7 @@ export function invalidateDirectAudioUrl(videoUrl) {
 }
 
 async function fetchDirectAudioUrl(ytDlpPath, videoUrl) {
+  const startedAt = Date.now();
   try {
     const { stdout } = await execute(
       ytDlpPath,
@@ -453,10 +454,23 @@ async function fetchDirectAudioUrl(ytDlpPath, videoUrl) {
       }
     );
     const lines = stdout.trim().split(/\r?\n/).map(line => line.trim()).filter(Boolean);
-    if (lines.length !== 1) return null;
+    if (lines.length !== 1) {
+      console.warn(`[yt-dlp] direct url unexpected output (${lines.length} lines) in ${Date.now() - startedAt}ms`);
+      return null;
+    }
     const parsed = new URL(lines[0]);
-    return parsed.protocol === 'https:' ? parsed.href : null;
-  } catch {
+    if (parsed.protocol !== 'https:') {
+      console.warn(`[yt-dlp] direct url non-https protocol (${parsed.protocol}) in ${Date.now() - startedAt}ms`);
+      return null;
+    }
+    return parsed.href;
+  } catch (err) {
+    const elapsed = Date.now() - startedAt;
+    const stderrLine = String(err?.stderr ?? '').trim().split(/\r?\n/).filter(Boolean).pop();
+    const detail = err?.killed
+      ? `timed out after ${elapsed}ms${stderrLine ? `: ${stderrLine}` : ''}`
+      : (stderrLine || err?.message || err?.code || 'unknown');
+    console.warn(`[yt-dlp] direct url failed in ${elapsed}ms: ${String(detail).slice(0, 200)}`);
     return null;
   }
 }
