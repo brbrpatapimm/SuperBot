@@ -5,6 +5,7 @@ import { PassThrough } from 'node:stream';
 import { Slots } from '../src/sessions.js';
 import { openPipeline } from '../src/pipeline.js';
 import { formatVoicePing } from '../src/voice.js';
+import { selectDirectAudioUrl } from '../src/youtube.js';
 
 function fakeLaunch(calls) {
   return (bin, args, opts) => {
@@ -130,4 +131,19 @@ test('formatVoicePing formats finite ws and udp latencies cleanly', () => {
   assert.equal(formatVoicePing({ ping: { ws: 55, udp: -1 } }), 'ws=55ms');
   assert.equal(formatVoicePing({ ping: null }), '');
   assert.equal(formatVoicePing(null), '');
+});
+
+test('selectDirectAudioUrl picks highest bitrate https audio format and skips cipher/http', () => {
+  const result = selectDirectAudioUrl({
+    adaptiveFormats: [
+      { mimeType: 'video/mp4; codecs="avc1"', bitrate: 900000, url: 'https://rr1.googlevideo.com/video' },
+      { mimeType: 'audio/mp4; codecs="mp4a.40.2"', bitrate: 128000, url: 'https://rr1.googlevideo.com/m4a' },
+      { mimeType: 'audio/webm; codecs="opus"', bitrate: 160000, url: 'http://rr1.googlevideo.com/insecure' },
+      { mimeType: 'audio/webm; codecs="opus"', bitrate: 155000, signatureCipher: 's=abc' },
+      { mimeType: 'audio/webm; codecs="opus"', bitrate: 145000, url: 'https://rr1.googlevideo.com/opus' },
+    ],
+  });
+  assert.equal(result, 'https://rr1.googlevideo.com/opus');
+  assert.equal(selectDirectAudioUrl({ adaptiveFormats: [] }), null);
+  assert.equal(selectDirectAudioUrl(null), null);
 });

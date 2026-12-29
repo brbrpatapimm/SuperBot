@@ -250,28 +250,45 @@ export function extractFirstSearchVideo(html, requestedBy) {
   return null;
 }
 
-async function fetchYouTubeInnerTubeMeta(videoId, signal) {
-  const watchUrl = `https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}`;
-  const res = await fetch("https://www.youtube.com/youtubei/v1/player?prettyPrint=false", {
+const INNERTUBE_PLAYER_URL = "https://www.youtube.com/youtubei/v1/player?prettyPrint=false";
+const INNERTUBE_ANDROID_HEADERS = {
+  "Content-Type": "application/json",
+  "User-Agent": "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip",
+  "X-YouTube-Client-Name": "3",
+  "X-YouTube-Client-Version": "20.10.38",
+};
+const INNERTUBE_ANDROID_CLIENT = {
+  clientName: "ANDROID",
+  clientVersion: "20.10.38",
+  osName: "Android",
+  osVersion: "14",
+  androidSdkVersion: 34,
+  hl: "en",
+  gl: "US",
+};
+
+export function selectDirectAudioUrl(streamingData) {
+  const adaptive = Array.isArray(streamingData?.adaptiveFormats) ? streamingData.adaptiveFormats : [];
+  const candidates = adaptive
+    .filter(fmt => typeof fmt?.mimeType === "string" && fmt.mimeType.startsWith("audio/") && typeof fmt.url === "string")
+    .sort((a, b) => (Number(b.bitrate) || 0) - (Number(a.bitrate) || 0));
+  for (const fmt of candidates) {
+    try {
+      const parsed = new URL(fmt.url);
+      if (parsed.protocol === "https:") return parsed.href;
+    } catch {
+      // Ignore malformed candidate URLs.
+    }
+  }
+  return null;
+}
+
+async function requestInnerTubePlayer(videoId, signal) {
+  const res = await fetch(INNERTUBE_PLAYER_URL, {
     method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      "User-Agent": "com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip",
-      "X-YouTube-Client-Name": "3",
-      "X-YouTube-Client-Version": "20.10.38",
-    },
+    headers: INNERTUBE_ANDROID_HEADERS,
     body: JSON.stringify({
-      context: {
-        client: {
-          clientName: "ANDROID",
-          clientVersion: "20.10.38",
-          osName: "Android",
-          osVersion: "14",
-          androidSdkVersion: 34,
-          hl: "en",
-          gl: "US",
-        },
-      },
+      context: { client: INNERTUBE_ANDROID_CLIENT },
       videoId,
       contentCheckOk: true,
       racyCheckOk: true,
@@ -279,12 +296,18 @@ async function fetchYouTubeInnerTubeMeta(videoId, signal) {
     signal: fetchSignal(signal, 3500),
   });
   if (!res.ok) return null;
-  const data = await res.json();
+  return res.json();
+}
+
+async function fetchYouTubeInnerTubeMeta(videoId, signal) {
+  const watchUrl = `https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}`;
+  const data = await requestInnerTubePlayer(videoId, signal);
   const details = data?.videoDetails;
   if (!details?.title) return null;
   const thumbs = details.thumbnail?.thumbnails;
   const thumbnail = Array.isArray(thumbs) && thumbs.length > 0 ? thumbs[thumbs.length - 1]?.url ?? null : null;
   const duration = Number(details.lengthSeconds);
+  const directUrl = data?.playabilityStatus?.status === "OK" ? selectDirectAudioUrl(data?.streamingData) : null;
   return {
     id: videoId,
     title: details.title,
@@ -292,6 +315,7 @@ async function fetchYouTubeInnerTubeMeta(videoId, signal) {
     duration: Number.isFinite(duration) && duration > 0 ? duration : 0,
     url: watchUrl,
     thumbnail,
+    directUrl,
   };
 }
 
@@ -342,6 +366,7 @@ export async function resolveYouTube(input, requestedBy, maxTracks = config.maxQ
       ]);
       const oembed = oembedResult.status === 'fulfilled' ? oembedResult.value : null;
       const meta = metaResult.status === 'fulfilled' ? metaResult.value : null;
+      if (meta?.directUrl) cacheDirectAudioUrl(meta.url, meta.directUrl);
       if (oembed) {
         if (!oembed.durationSec && meta?.duration) {
           oembed.durationSec = Math.max(0, Math.round(meta.duration));
@@ -441,6 +466,42 @@ export function invalidateDirectAudioUrl(videoUrl) {
   directUrlCache.delete(canonicalizeVideoUrl(videoUrl));
 }
 
+
+
+function cacheDirectAudioUrl(videoUrl, directUrl) {
+  if (!videoUrl || !directUrl) return;
+  const key = canonicalizeVideoUrl(videoUrl);
+  pruneDirectUrlCache();
+  directUrlCache.set(key, {
+    promise: Promise.resolve(directUrl),
+    expiresAt: Date.now() + DIRECT_URL_TTL_MS,
+  });
+}
+
+async function fetchInnerTubeDirectAudioUrl(videoUrl) {
+  const videoId = extractYouTubeVideoId(videoUrl);
+  if (!videoId) return null;
+  const startedAt = Date.now();
+  try {
+    const data = await requestInnerTubePlayer(videoId);
+    const status = data?.playabilityStatus?.status;
+    if (status !== 'OK') {
+      console.warn('[innertube] direct url unavailable (' + (status || 'unknown') + ') in ' + (Date.now() - startedAt) + 'ms');
+      return null;
+    }
+    const directUrl = selectDirectAudioUrl(data?.streamingData);
+    if (!directUrl) {
+      console.warn('[innertube] direct url missing in ' + (Date.now() - startedAt) + 'ms');
+      return null;
+    }
+    console.log('[innertube] direct url ok in ' + (Date.now() - startedAt) + 'ms');
+    return directUrl;
+  } catch (err) {
+    console.warn('[innertube] direct url failed in ' + (Date.now() - startedAt) + 'ms: ' + String(err?.message ?? err).slice(0, 160));
+    return null;
+  }
+}
+
 async function fetchDirectAudioUrl(ytDlpPath, videoUrl) {
   const startedAt = Date.now();
   try {
@@ -449,7 +510,7 @@ async function fetchDirectAudioUrl(ytDlpPath, videoUrl) {
       [
         '--ignore-config',
         '--force-ipv4',
-        '--socket-timeout', '8',
+        '--socket-timeout', '15',
         '--no-warnings',
         '--no-playlist',
         '--extractor-args', 'youtube:player_client=ios_producer',
@@ -458,7 +519,7 @@ async function fetchDirectAudioUrl(ytDlpPath, videoUrl) {
         '--', videoUrl,
       ],
       {
-        timeout: 8_000,
+        timeout: 20_000,
         maxBuffer: 256 * 1024,
         windowsHide: true,
         killSignal: 'SIGKILL',
@@ -466,12 +527,12 @@ async function fetchDirectAudioUrl(ytDlpPath, videoUrl) {
     );
     const lines = stdout.trim().split(/\r?\n/).map(line => line.trim()).filter(Boolean);
     if (lines.length !== 1) {
-      console.warn(`[yt-dlp] direct url unexpected output (${lines.length} lines) in ${Date.now() - startedAt}ms`);
+      console.warn('[yt-dlp] direct url unexpected output (' + lines.length + ' lines) in ' + (Date.now() - startedAt) + 'ms');
       return null;
     }
     const parsed = new URL(lines[0]);
     if (parsed.protocol !== 'https:') {
-      console.warn(`[yt-dlp] direct url non-https protocol (${parsed.protocol}) in ${Date.now() - startedAt}ms`);
+      console.warn('[yt-dlp] direct url non-https protocol (' + parsed.protocol + ') in ' + (Date.now() - startedAt) + 'ms');
       return null;
     }
     return parsed.href;
@@ -479,22 +540,26 @@ async function fetchDirectAudioUrl(ytDlpPath, videoUrl) {
     const elapsed = Date.now() - startedAt;
     const stderrLine = String(err?.stderr ?? '').trim().split(/\r?\n/).filter(Boolean).pop();
     const detail = err?.killed
-      ? `timed out after ${elapsed}ms${stderrLine ? `: ${stderrLine}` : ''}`
+      ? 'timed out after ' + elapsed + 'ms' + (stderrLine ? ': ' + stderrLine : '')
       : (stderrLine || err?.message || err?.code || 'unknown');
-    console.warn(`[yt-dlp] direct url failed in ${elapsed}ms: ${String(detail).slice(0, 200)}`);
+    console.warn('[yt-dlp] direct url failed in ' + elapsed + 'ms: ' + String(detail).slice(0, 200));
     return null;
   }
 }
 
-function getOrStartDirectAudioUrl(videoUrl) {
+function getOrStartDirectAudioUrl(videoUrl, { allowYtDlpFallback = false } = {}) {
   const key = canonicalizeVideoUrl(videoUrl);
   const existing = directUrlCache.get(key);
   if (existing && existing.expiresAt > Date.now()) {
     return existing.promise;
   }
   pruneDirectUrlCache();
-  const promise = resolveYtDlp()
-    .then(ytDlp => fetchDirectAudioUrl(ytDlp.path, videoUrl))
+  const promise = fetchInnerTubeDirectAudioUrl(videoUrl)
+    .then(async url => {
+      if (url || !allowYtDlpFallback) return url;
+      const ytDlp = await resolveYtDlp();
+      return fetchDirectAudioUrl(ytDlp.path, videoUrl);
+    })
     .then(url => {
       if (!url && directUrlCache.get(key)?.promise === promise) {
         directUrlCache.delete(key);
@@ -511,9 +576,9 @@ function getOrStartDirectAudioUrl(videoUrl) {
   return promise;
 }
 
-export function prefetchDirectAudioUrl(videoUrl) {
+export function prefetchDirectAudioUrl(videoUrl, options = {}) {
   if (!videoUrl || !isYouTubeUrl(videoUrl)) return;
-  void getOrStartDirectAudioUrl(videoUrl);
+  void getOrStartDirectAudioUrl(videoUrl, options);
 }
 
 function awaitWithSignal(promise, signal) {

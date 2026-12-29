@@ -136,7 +136,7 @@ export class GuildQueue {
     const next = this.loopMode === 'track' ? this.current : this.tracks[0];
     if (!next?.url || this.attempt.prefetchedUrl === next.url) return;
     this.attempt.prefetchedUrl = next.url;
-    prefetchDirectAudioUrl(next.url);
+    prefetchDirectAudioUrl(next.url, { allowYtDlpFallback: true });
   }
 
   startPanelTimer() {
