@@ -83,11 +83,13 @@ test('Discord player switches from Ogg Opus to prewarmed inline PCM without a pa
     q.setPrewarm(candidate);
     return candidate;
   };
-  q.enqueue(tracks);
+  q.enqueue([tracks[0]]);
   q.prewarmTrack(tracks[0]);
   q.playNext('request');
   await entersState(q.player, AudioPlayerStatus.Playing, 5000);
   assert.equal(q.current, tracks[0]);
+  assert.equal(q.prewarm, null);
+  q.enqueue([tracks[1]]);
   assert.equal(q.prewarm?.url, tracks[1].url);
   assert.ok(q.skip());
   await entersState(q.player, AudioPlayerStatus.Playing, 5000);

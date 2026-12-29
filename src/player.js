@@ -303,7 +303,13 @@ export class GuildQueue {
     this.persist();
 
     const shouldStart = !this.current && this.player.state.status === AudioPlayerStatus.Idle;
-    if (!shouldStart) void this.refreshPanel();
+    if (!shouldStart) {
+      // Do not wait for the next two-second tick when the first successor arrives.
+      if (this.prefetchTimer && added.length && this.tracks.length === added.length) {
+        this.maybePrefetchNext();
+      }
+      void this.refreshPanel();
+    }
     return {
       addedCount: added.length,
       truncated: newTracks.length > added.length,

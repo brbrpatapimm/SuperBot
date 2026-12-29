@@ -187,3 +187,22 @@ test('prefetch works without Discord panel and warms only the next track', () =>
   q.destroy();
   assert.equal(q.prefetchTimer, null);
 });
+test('late enqueue warms one successor immediately and reuses it across timer ticks', t => {
+  const q = queue();
+  t.after(() => q.destroy());
+  q.current = { title: 'playing', durationSec: 80 };
+  q.offset = 79;
+  q.attempt = { controller: new AbortController() };
+  const calls = [];
+  q.prewarmTrack = track => {
+    calls.push(track.url);
+    q.setPrewarm({ matches: candidate => candidate === track.url, cancel() {} });
+  };
+  q.startPrefetchTimer();
+  assert.deepEqual(calls, []);
+  q.enqueue([{ url }]);
+  assert.deepEqual(calls, [url]);
+  q.enqueue([{ url: 'https://youtu.be/12345678901' }]);
+  q.maybePrefetchNext();
+  assert.deepEqual(calls, [url]);
+});
