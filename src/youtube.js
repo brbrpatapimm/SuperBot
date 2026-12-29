@@ -5,7 +5,8 @@ import { promisify } from 'node:util';
 import { Slots } from './sessions.js';
 import { AudioStarts, MetadataCache } from './audio-cache.js';
 import { openPipeline } from './pipeline.js';
-import { resetYtDlpCache, resolveYtDlp } from './yt-dlp.js';
+import { getYtDlpCachePath, resetYtDlpCache, resolveYtDlp } from './yt-dlp.js';
+import { extractor, parseAudioEntry } from './extractor.js';
 const execute = promisify(execFile);
 import { config } from "./config.js";
 
@@ -87,6 +88,8 @@ export async function resolveFfmpegPath() {
       if (typeof bin === "string" && bin.length > 0) {
         const info = await stat(bin);
         if (info.isFile() && info.size > 0) {
+          await execute(bin, ['-version'], { windowsHide: true, timeout: 12000, killSignal: 'SIGKILL' });
+          ffmpegProbedAt = Date.now();
           cachedFfmpegPath = bin;
           return cachedFfmpegPath;
         }
@@ -580,7 +583,7 @@ async function fetchDirectAudioUrl(ytDlpPath, videoUrl, signal) {
       ],
       {
         signal,
-        timeout: 12_000,
+        timeout: 20_000,
         maxBuffer: 256 * 1024,
         windowsHide: true,
         killSignal: 'SIGKILL',
@@ -591,14 +594,8 @@ async function fetchDirectAudioUrl(ytDlpPath, videoUrl, signal) {
       console.warn('[yt-dlp] direct url unexpected output (' + lines.length + ' lines) in ' + (Date.now() - startedAt) + 'ms');
       return null;
     }
-    const [codec, rate, channels, address] = lines[0].split(/\s+/);
-    const parsed = new URL(address);
-    if (parsed.protocol !== 'https:') {
-      console.warn('[yt-dlp] direct url non-https protocol (' + parsed.protocol + ') in ' + (Date.now() - startedAt) + 'ms');
-      return null;
-    }
-    return { ...makeDirectEntry(parsed.href, 'yt-dlp'),
-      opus: codec === 'opus' && Number(rate) === 48000 && Number(channels) === 2 };
+    const [acodec, asr, audio_channels, url] = lines[0].split(/\s+/);
+    return parseAudioEntry({ acodec, asr, audio_channels, url });
   } catch (err) {
     if (signal?.aborted) return null;
     const elapsed = Date.now() - startedAt;
@@ -621,7 +618,13 @@ function getOrStartDirectAudioUrl(videoUrl, { allowYtDlpFallback = false, signal
   pruneDirectUrlCache();
   const promise = fetchInnerTubeDirectAudioUrl(videoUrl)
     .then(async entry => {
-      if (entry || !allowYtDlpFallback || isDirectAudioBlocked('yt-dlp')) return entry;
+      if (entry || isDirectAudioBlocked('yt-dlp')) return entry;
+      const id = extractYouTubeVideoId(videoUrl);
+      if (id && extractor.ready) {
+        const warm = await extractor.lookup(id, signal);
+        if (warm) return warm;
+      }
+      if (!allowYtDlpFallback || signal?.aborted) return null;
       const release = searches.take();
       try {
         const ytDlp = await resolveYtDlp();
@@ -629,8 +632,13 @@ function getOrStartDirectAudioUrl(videoUrl, { allowYtDlpFallback = false, signal
       } finally { release(); }
     })
     .then(entry => {
-      if (!entry && directUrlCache.get(key)?.promise === promise) {
-        directUrlCache.delete(key);
+      const cached = directUrlCache.get(key);
+      if (cached?.promise === promise) {
+        if (!entry) directUrlCache.delete(key);
+        else {
+          const expiry = Number(new URL(entry.url).searchParams.get('expire')) * 1000;
+          cached.expiresAt = Math.min(Date.now() + DIRECT_URL_TTL_MS, expiry > 0 ? expiry - 15000 : Infinity);
+        }
       }
       return entry;
     })
@@ -665,7 +673,7 @@ function awaitWithSignal(promise, signal) {
 async function resolveDirectAudioUrl(videoUrl, signal, offset) {
   // For long seeks a seekable HTTPS input avoids decoding the whole prefix.
   const seek = offset >= 30;
-  const budget = AbortSignal.timeout(seek ? 6000 : 1000);
+  const budget = AbortSignal.timeout(seek ? 6000 : extractor.ready ? 2800 : 1000);
   const bounded = signal ? AbortSignal.any([signal, budget]) : budget;
   try {
     return await awaitWithSignal(getOrStartDirectAudioUrl(videoUrl, {
@@ -675,6 +683,14 @@ async function resolveDirectAudioUrl(videoUrl, signal, offset) {
     signal?.throwIfAborted();
     return null;
   }
+}
+
+// Only the managed Linux zip application is importable by the Python helper.
+export async function warmExtractor(music) {
+  if (process.platform !== 'linux' || process.env.YTDLP_WORKER === '0' || extractor.child) return;
+  const tool = await resolveYtDlp({ autoDownload: false });
+  if (tool.path !== getYtDlpCachePath('yt-dlp') || music.closing || streams.used || searches.used || music.jobs?.map.size) return;
+  extractor.start(tool.path);
 }
 
 export function warmupAudioTools() {

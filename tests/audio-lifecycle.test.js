@@ -191,7 +191,7 @@ test('late enqueue warms one successor immediately and reuses it across timer ti
   const q = queue();
   t.after(() => q.destroy());
   q.current = { title: 'playing', durationSec: 80 };
-  q.offset = 79;
+  q.offset = 64;
   q.attempt = { controller: new AbortController() };
   const calls = [];
   q.prewarmTrack = track => {

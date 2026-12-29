@@ -35,7 +35,7 @@ function buildDecoderArgs(seek, outputFormat, volume, inputTarget = 'pipe:0', us
   const inputFlags = isDirect
     ? ['-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '5', '-rw_timeout', '15000000', ...uaFlags, '-probesize', '64k', '-analyzeduration', '0', ...seek, '-i', inputTarget, '-vn']
     : ['-probesize', '128k', '-analyzeduration', '0', '-i', 'pipe:0', ...seek, '-vn'];
-  const base = ['-loglevel', 'warning', ...inputFlags];
+  const base = ['-loglevel', 'warning', '-filter_threads', '1', '-threads', '1', ...inputFlags];
   const clamped = Math.min(150, Math.max(1, Math.round(Number(volume) || 100)));
   if (outputFormat === 'ogg-opus') {
     if (isDirect && directOpus && clamped === 100 && !seek.length) {
@@ -280,7 +280,7 @@ export function openPipeline(source, decoder, url, slots, {
     let stderrLineBuf = '';
     children.add(proc);
     proc.stderr?.on('data', chunk => {
-      const text = String(chunk);
+      const text = String(chunk).replace(/https?:\/\/\S+/gi, '[media]');
       stderrTail = appendTail(stderrTail, text);
       stderrLineBuf += text;
       const lines = stderrLineBuf.split(/\r?\n/);

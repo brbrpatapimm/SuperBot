@@ -13,6 +13,8 @@ import { playbackMetrics } from './playback-metrics.js';
 
 const MAX_CONSECUTIVE_FAILURES = 5;
 const PREFETCH_LEAD_SEC = 65;
+// Cover a 13.5s cold CLI start plus the polling interval.
+const PREWARM_LEAD_SEC = 18;
 
 export function formatDuration(totalSec) {
   const sec = Math.max(0, Math.floor(Number(totalSec) || 0));
@@ -178,9 +180,9 @@ export class GuildQueue {
       }).catch(() => {}); // Playback retries a failed speculative lookup.
     }
     if (!next.url) return;
-    if (left <= 8 && left > 0 && streams.used < streams.limit && !this.prewarm) {
+    if (left <= PREWARM_LEAD_SEC && left > 0 && streams.used < streams.limit && !this.prewarm) {
       this.prewarmTrack(next);
-    } else if (left > 8 && attempt.prefetchedUrl !== next.url) {
+    } else if (left > PREWARM_LEAD_SEC + 22 && attempt.prefetchedUrl !== next.url) {
       attempt.prefetchedUrl = next.url;
       prefetchDirectAudioUrl(next.url, { allowYtDlpFallback: true, signal });
     }
@@ -271,6 +273,7 @@ export class GuildQueue {
     this.persist();
 
     const shouldStart = !this.current && this.player.state.status === AudioPlayerStatus.Idle;
+    if (shouldStart) this.consecutiveFailures = 0;
     if (!shouldStart) {
       // Do not wait for the next two-second tick when the first successor arrives.
       if (this.prefetchTimer && added.length && this.tracks.length === added.length) {
@@ -324,6 +327,7 @@ export class GuildQueue {
       if (++this.consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
         this.safeSend('Queue cleared after five consecutive failures. Staying in voice.');
         this.tracks.length = 0;
+        this.consecutiveFailures = 0;
       }
     } else if (reason === 'end') {
       this.consecutiveFailures = 0;
@@ -379,7 +383,6 @@ export class GuildQueue {
     this.persist();
     if (!this.current) {
       this.clearPrewarm();
-      this.consecutiveFailures = 0;
       this.lastTrack = null;
       console.log(`[voice] ${this.guildId} idle, staying connected`);
       return;
@@ -535,6 +538,7 @@ export class GuildQueue {
 
   setVolume(level) {
     const clamped = Math.min(150, Math.max(1, Math.round(level)));
+    if (this.volume !== clamped) this.clearPrewarm();
     this.volume = clamped;
     this.activeResource?.volume?.setVolumeLogarithmic(clamped / 100);
     this.persist();
@@ -547,6 +551,7 @@ export class GuildQueue {
       throw new Error("Loop mode must be off, track, or queue.");
     }
     this.loopMode = mode;
+    if (this.prefetchTimer) this.maybePrefetchNext();
     this.persist();
     void this.refreshPanel();
     return mode;
@@ -557,6 +562,7 @@ export class GuildQueue {
       const j = Math.floor(Math.random() * (i + 1));
       [this.tracks[i], this.tracks[j]] = [this.tracks[j], this.tracks[i]];
     }
+    if (this.prefetchTimer) this.maybePrefetchNext();
     this.persist();
     void this.refreshPanel();
     return this.tracks.length;

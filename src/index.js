@@ -18,7 +18,7 @@ import { config, validateBotConfig } from "./config.js";
 import { formatDuration, resolveSpotifyAudio } from './player.js';
 import { playbackMetrics } from './playback-metrics.js';
 import { isSpotifyInput, resolveSpotify } from "./spotify.js";
-import { createPrewarmPipeline, isYouTubeUrl, looksLikeUrl, resolveYouTube } from "./youtube.js";
+import { createPrewarmPipeline, extractYouTubeVideoId, isYouTubeUrl, looksLikeUrl, resolveYouTube } from "./youtube.js";
 
 validateBotConfig();
 
@@ -143,10 +143,6 @@ async function handlePlay(interaction, queryOverride) {
     );
     let result;
     try {
-      result = await resolveTask;
-      // Only the first reservation may warm audio while voice and Discord are pending.
-      await job.wait();
-      const first = result.tracks[0];
       const canWarm = () => {
         const q = music.get(id);
         const saved = music.saved.get(id);
@@ -154,19 +150,31 @@ async function handlePlay(interaction, queryOverride) {
           !q?.destroyed && !q?.current && !saved?.current && !q?.paused &&
           !saved?.paused && !q?.tracks.length && !saved?.tracks.length;
       };
+      const warm = url => createPrewarmPipeline(url, {
+        offset: 0,
+        volume: music.get(id)?.volume ?? music.saved.get(id)?.volume ?? config.defaultVolume,
+        onLog: message => console.warn('[' + id + '] ' + message),
+      });
+      // Only a single foreground reservation may start before metadata arrives.
+      const videoId = !isSpotify && extractYouTubeVideoId(query);
+      if (videoId && !config.innerTubeDirect && music.jobs.map.get(id)?.size === 1 && canWarm()) {
+        prewarm = warm('https://www.youtube.com/watch?v=' + videoId);
+      }
+      result = await resolveTask;
+      await job.wait();
+      const first = result.tracks[0];
       if (canWarm() && first?.source === 'spotify' && !first.url) {
         await resolveSpotifyAudio(first, preparation.signal).catch(() => {});
       }
-      if (canWarm() && first?.url) {
-        prewarm = createPrewarmPipeline(first.url, {
-          offset: 0,
-          volume: music.get(id)?.volume ?? music.saved.get(id)?.volume ?? config.defaultVolume,
-          onLog: message => console.warn(`[${id}] ${message}`),
-        });
+      if (prewarm && (!canWarm() || prewarm.url !== first?.url)) {
+        prewarm.cancel();
+        prewarm = null;
       }
+      if (!prewarm && first?.url && canWarm()) prewarm = warm(first.url);
       const replyError = await acknowledgement;
       if (replyError) throw replyError;
     } catch (resolveErr) {
+      cancelPrewarm();
       // Finish the voice reservation in FIFO order, even if the song lookup failed.
       await attachSettled;
       throw resolveErr;

@@ -3,15 +3,22 @@ import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { setTimeout as wait } from 'node:timers/promises';
 import { config } from './config.js';
 import { playbackMetrics } from './playback-metrics.js';
-import { checkAudio, streams, searches } from './youtube.js';
+import { checkAudio, warmExtractor, streams, searches } from './youtube.js';
+import { extractor } from './extractor.js';
 
 export function monitor(client, music) {
   let audio = false;
   let lastAudio;
+  const prepare = () => {
+    if (audio && !music.closing) void warmExtractor(music).catch(() => {});
+  };
+  const retryWarmup = setInterval(prepare, 60000);
+  retryWarmup.unref();
   const probe = async () => {
     audio = await checkAudio();
     if (audio !== lastAudio) console.log('[health] audio=' + audio);
     lastAudio = audio;
+    prepare();
   };
   // Skip periodic yt-dlp --version subprocess spawns when no HTTP health endpoint is enabled.
   let checks = null;
@@ -22,7 +29,9 @@ export function monitor(client, music) {
   } else {
     // Defer pre-warm slightly so Discord login and recovery do not spike CPU together.
     warmup = setTimeout(() => {
-      if (!music.closing && !streams.used && !searches.used) void probe();
+      if (music.closing) return;
+      if (!streams.used && !searches.used && !music.jobs?.map.size) void probe();
+      else warmup.refresh();
     }, 5000);
     warmup.unref();
   }
@@ -71,6 +80,8 @@ export function monitor(client, music) {
     if (music.closing) return;
     process.exitCode = code;
     const limit = setTimeout(() => process.exit(1), 15000);
+    clearInterval(retryWarmup);
+    extractor.stop();
     if (checks) clearInterval(checks);
     if (warmup) clearTimeout(warmup);
     clearInterval(checkpoint);

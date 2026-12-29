@@ -55,6 +55,7 @@ All variables are listed in `.env.example`:
 - `MAX_SEARCHES` (default `3`) limits concurrent yt-dlp searches.
 - `MAX_STREAMS` (default `4`) limits simultaneous audio pipelines.
 - `MAX_AUDIO_STARTS` (default `2`) limits pipelines starting up until their initial buffer is ready. The effective limit never exceeds `MAX_STREAMS`.
+- `YTDLP_WORKER` (default `1`) keeps one Python helper ready on Linux when using the managed `data/bin/yt-dlp` zip application. Set to `0` to save RAM. A cold or busy helper is skipped. A lookup has a 2.5 second deadline before CLI fallback. Signed media URLs stay in a bounded in-memory cache for up to 90 seconds. The player prepares one successor up to 18 seconds before a known track end.
 - `INNERTUBE_DIRECT` (default `0`) enables direct InnerTube audio when set to `1`. Leave it off on hosts that return HTTP 403 for those streams. Metadata lookup still uses InnerTube.
 - `INLINE_VOLUME` (default `0`) enables immediate volume changes with `1`. This uses PCM and software encoding, so check CPU usage before enabling it on a shared host. At `0`, changes apply on the next track and compatible direct stereo Opus streams can bypass encoding at 100% volume without seeking.
 - `QUEUE_DB` (default `data/superbot.sqlite`) must be writable and persistent.
