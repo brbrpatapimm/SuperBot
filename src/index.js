@@ -15,9 +15,10 @@ import {
   PermissionsBitField,
 } from "discord.js";
 import { config, validateBotConfig } from "./config.js";
-import { formatDuration } from './player.js';
+import { formatDuration, resolveSpotifyAudio } from './player.js';
+import { playbackMetrics } from './playback-metrics.js';
 import { isSpotifyInput, resolveSpotify } from "./spotify.js";
-import { createPrewarmPipeline, extractYouTubeVideoId, isYouTubeUrl, looksLikeUrl, prefetchDirectAudioUrl, resolveYouTube, warmupAudioTools } from "./youtube.js";
+import { createPrewarmPipeline, isYouTubeUrl, looksLikeUrl, resolveYouTube } from "./youtube.js";
 
 validateBotConfig();
 
@@ -57,6 +58,7 @@ function queueShortcutRow(count) {
 }
 
 async function handlePlay(interaction, queryOverride) {
+  const startedAt = Date.now();
   const memberChannel = interaction.member?.voice?.channel;
   if (!memberChannel) {
     await replyEphemeral(interaction, "Join a voice channel before using `/play`.");
@@ -86,10 +88,19 @@ async function handlePlay(interaction, queryOverride) {
       prewarm = null;
     }
   };
+  let acknowledgement;
   const onJobAbort = () => cancelPrewarm();
   job.signal.addEventListener('abort', onJobAbort, { once: true });
   try {
-    await interaction.deferReply();
+    acknowledgement = interaction.reply({ content: 'Preparing audio…' }).then(() => {
+      const elapsed = Date.now() - startedAt;
+      playbackMetrics.record('ack', elapsed);
+      console.log(`[play] ${id} ack=${elapsed}ms`);
+      return null;
+    }, error => {
+      playbackMetrics.record('ack', null);
+      return error;
+    });
     job.signal.throwIfAborted();
     const query = (queryOverride ?? interaction.options.getString('query', true)).trim();
     const by = interaction.user.tag ?? interaction.user.username;
@@ -104,15 +115,12 @@ async function handlePlay(interaction, queryOverride) {
     const resolve = isSpotify ? resolveSpotify : resolveYouTube;
     const hadQueue = Boolean(music.get(id));
     const willPlayNow = !music.get(id)?.current && !music.saved.get(id)?.current;
-    if (willPlayNow && !isSpotify && extractYouTubeVideoId(query)) {
-      prefetchDirectAudioUrl(query);
-    }
-    // Resolve metadata, pre-warm audio, and join voice in parallel.
-    const resolveStartedAt = Date.now();
+    // Start metadata and voice while Discord acknowledges the request.
+    // Commit the queue only after the acknowledgement succeeds.
+    const resolveStartedAt = startedAt;
     const resolveTask = resolve(query, by, remaining, job.signal).then(
       res => {
         console.log(`[play] ${id} resolve=${source} tracks=${res?.tracks?.length ?? 0} ${Date.now() - resolveStartedAt}ms`);
-        if (willPlayNow && res?.tracks?.[0]?.url) prefetchDirectAudioUrl(res.tracks[0].url);
         return res;
       },
       err => {
@@ -122,12 +130,17 @@ async function handlePlay(interaction, queryOverride) {
       }
     );
     const attachSettled = music.attach(job, memberChannel, interaction.channel, valid).then(
-      value => ({ status: 'fulfilled', value }),
+      value => {
+        console.log(`[play] ${id} attached=${Date.now() - startedAt}ms`);
+        return { status: 'fulfilled', value };
+      },
       reason => ({ status: 'rejected', reason })
     );
     let result;
     try {
-      result = await resolveTask;
+      const [resolved, replyError] = await Promise.all([resolveTask, acknowledgement]);
+      if (replyError) throw replyError;
+      result = resolved;
     } catch (resolveErr) {
       const attachOutcome = await attachSettled;
       if (attachOutcome.status === 'fulfilled') {
@@ -138,18 +151,15 @@ async function handlePlay(interaction, queryOverride) {
     }
     const first = result.tracks[0];
     const savedPaused = Boolean(music.get(id)?.paused ?? music.saved.get(id)?.paused);
-    if (willPlayNow && !savedPaused && first?.url && first.source !== 'spotify' && !job.signal.aborted) {
+    if (willPlayNow && !savedPaused && first?.source === 'spotify') {
+      await resolveSpotifyAudio(first, job.signal).catch(() => {});
+    }
+    if (willPlayNow && !savedPaused && first?.url && !job.signal.aborted) {
       prewarm = createPrewarmPipeline(first.url, {
         offset: 0,
         volume: music.get(id)?.volume ?? music.saved.get(id)?.volume ?? config.defaultVolume,
         onLog: message => console.warn(`[${id}] ${message}`),
       });
-    }
-    let earlyReplied = false;
-    if (willPlayNow && !savedPaused && result.tracks.length === 1 && first && !job.signal.aborted) {
-      const title = String(first.title).slice(0, 250);
-      const dur = formatDuration(first.durationSec);
-      earlyReplied = await interaction.editReply({ content: `Starting **${title}** (${dur})` }).then(() => true, () => false);
     }
     const attachOutcome = await attachSettled;
     if (attachOutcome.status === 'rejected') throw attachOutcome.reason;
@@ -172,7 +182,7 @@ async function handlePlay(interaction, queryOverride) {
         queue.setPrewarm(prewarm);
         prewarm = null;
       }
-      queue.playNext();
+      queue.playNext('request', startedAt);
     } else {
       cancelPrewarm();
     }
@@ -181,9 +191,6 @@ async function handlePlay(interaction, queryOverride) {
     const note = music.failed.has(id) ? ' Session storage is pending.' : '';
     job.release();
     const pausedNote = queue.paused ? ' Session is paused — use `/resume` to play.' : '';
-    if (earlyReplied && !queue.paused && info.started && info.addedCount === 1 && !note) {
-      return;
-    }
     if (info.addedCount === 1 && first) {
       const title = String(first.title).slice(0, 250);
       const dur = formatDuration(first.durationSec);
@@ -202,6 +209,7 @@ async function handlePlay(interaction, queryOverride) {
       });
     }
   } catch (error) {
+    await acknowledgement;
     if (error.name === 'AbortError' && job.signal.aborted) throw Error('Request cancelled.');
     throw error;
   } finally {
@@ -215,7 +223,6 @@ client.once(Events.ClientReady, (readyClient) => {
   console.log(
     `SuperBot online as ${readyClient.user.tag} in ${readyClient.guilds.cache.size} server(s).`
   );
-  void warmupAudioTools();
   music.recover(readyClient).catch(err => console.error('[recovery]', err.name));
 });
 

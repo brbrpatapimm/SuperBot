@@ -78,6 +78,7 @@ export class MusicManager {
 
   async attach(job, channel, text, valid) {
     const id = channel.guild.id;
+    const startedAt = Date.now();
     await job.wait();
     job.signal.throwIfAborted();
     if (this.closing || !valid() || !mayJoin(channel)) throw Error('The voice channel or permissions changed.');
@@ -90,7 +91,7 @@ export class MusicManager {
     }
     try {
       const pendingState = fresh && this.saved.get(id);
-      if (pendingState?.current?.url && pendingState.current.source !== 'spotify' && !pendingState.paused) {
+      if (pendingState?.current?.url && !pendingState.paused) {
         const pendingOffset = pendingState.current.durationSec
           ? Math.max(0, Math.min(pendingState.offset || 0, pendingState.current.durationSec - 1))
           : 0;
@@ -106,13 +107,12 @@ export class MusicManager {
       const state = fresh && this.saved.get(id);
       if (state) {
         q.current = state.current ? { ...state.current } : null;
-        if (q.current?.source === 'spotify') q.current.url = null;
         q.tracks = state.tracks.map(track => ({ ...track }));
         q.volume = state.volume;
         q.loopMode = state.loopMode;
         q.paused = Boolean(state.paused && q.current);
         q.offset = q.current?.durationSec ? Math.max(0, Math.min(state.offset || 0, q.current.durationSec - 1)) : 0;
-        q.playNext();
+        q.playNext('recovery', startedAt);
       }
       return q;
     } catch (err) {

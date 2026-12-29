@@ -29,7 +29,7 @@ function resolveClientSpec(entry, defaultSourceArgs) {
   return { name: null, args: defaultSourceArgs };
 }
 
-function buildDecoderArgs(seek, outputFormat, volume, inputTarget = 'pipe:0', userAgent = null) {
+function buildDecoderArgs(seek, outputFormat, volume, inputTarget = 'pipe:0', userAgent = null, directOpus = false) {
   const isDirect = inputTarget !== 'pipe:0';
   const uaFlags = isDirect && userAgent ? ['-user_agent', userAgent] : [];
   const inputFlags = isDirect
@@ -38,6 +38,9 @@ function buildDecoderArgs(seek, outputFormat, volume, inputTarget = 'pipe:0', us
   const base = ['-loglevel', 'warning', ...inputFlags];
   const clamped = Math.min(150, Math.max(1, Math.round(Number(volume) || 100)));
   if (outputFormat === 'ogg-opus') {
+    if (isDirect && directOpus && clamped === 100 && !seek.length) {
+      return [...base, '-map', '0:a:0', '-c:a', 'copy', '-f', 'ogg', '-page_duration', '20000', 'pipe:1'];
+    }
     const filter = clamped === 100
       ? []
       : ['-af', `volume=${Math.pow(clamped / 100, 1.660964).toFixed(3)}`];
@@ -89,18 +92,22 @@ export function openPipeline(source, decoder, url, slots, {
   directUrl = null,
   directUserAgent = null,
   directSource = null,
+  directOpus = false,
   prebufferBytes = 0,
   prebufferMs = 350,
   stallWarnMs = 2000,
   warnThrottleMs = 5000,
   now = Date.now,
+  startedAt = now(),
   onFirstChunk = null,
+  onClientReady = null,
   onDirectFailure = null,
   onLog = message => console.warn(message)
 } = {}) {
   signal?.throwIfAborted();
   const release = slots.take();
   const children = new Set();
+  const stages = { startedAt };
   const clients = playerClients.length > 0 ? playerClients : [null];
   let clientIndex = 0;
   let closed = false;
@@ -121,6 +128,7 @@ export function openPipeline(source, decoder, url, slots, {
   const settleReady = () => {
     if (readySettled) return;
     readySettled = true;
+    if (started && !closed) stages.ffmpegReady = now();
     clearTimeout(prebufferTimer);
     resolveReady();
   };
@@ -143,6 +151,8 @@ export function openPipeline(source, decoder, url, slots, {
       const t = now();
       if (!started) {
         started = true;
+        stages.firstAudio = t;
+        if (!usingDirect) onClientReady?.(resolveClientSpec(clients[clientIndex], sourceArgs).name);
         onFirstChunk?.();
         if (prebufferBytes > 0 && prebufferMs > 0) {
           prebufferTimer = setTimeout(settleReady, prebufferMs);
@@ -206,6 +216,9 @@ export function openPipeline(source, decoder, url, slots, {
     let stderrTail = '';
     input = proc;
     children.add(proc);
+    stages.ytdlpSpawn = now();
+    delete stages.firstByte;
+    proc.stdout.once('data', () => { stages.firstByte = now(); });
     proc.stderr?.on('data', chunk => { stderrTail = appendTail(stderrTail, chunk); });
     proc.stderr?.on('error', () => {});
     proc.on('error', err => {
@@ -259,10 +272,11 @@ export function openPipeline(source, decoder, url, slots, {
     const isDirect = inputTarget !== 'pipe:0';
     const proc = launch(
       decoder,
-      buildDecoderArgs(seek, outputFormat, volume, inputTarget, directUserAgent),
+      buildDecoderArgs(seek, outputFormat, volume, inputTarget, directUserAgent, directOpus),
       { windowsHide: true, stdio: [isDirect ? 'ignore' : 'pipe', 'pipe', 'pipe'] }
     );
     let stderrTail = '';
+    stages.ffmpegSpawn = now();
     let stderrLineBuf = '';
     children.add(proc);
     proc.stderr?.on('data', chunk => {
@@ -296,10 +310,10 @@ export function openPipeline(source, decoder, url, slots, {
         if (!children.size) release();
         return;
       }
-      if (isDirect && usingDirect && !started && code !== 0) {
+      if (isDirect && usingDirect && !started) {
         usingDirect = false;
         const line = extractErrorLine(stderrTail);
-        const detail = line || `exit ${code}`;
+        const detail = /\b403\b|forbidden/i.test(stderrTail) ? 'HTTP 403 Forbidden' : line || `exit ${code}`;
         onDirectFailure?.({ source: directSource, line: detail });
         onLog(`[ffmpeg] direct stream failed (${detail}), falling back to yt-dlp pipe`);
         last = now();
@@ -319,6 +333,7 @@ export function openPipeline(source, decoder, url, slots, {
       if (!children.size) release();
       if (code !== 0 || !started) {
         const line = extractErrorLine(stderrTail);
+        if (isDirect && usingDirect) onDirectFailure?.({ source: directSource, line: line || `exit ${code}` });
         if (line) onLog(`[ffmpeg] exit ${code}: ${line}`);
         return failed({ fromDirect: usingDirect });
       }
@@ -368,7 +383,7 @@ export function openPipeline(source, decoder, url, slots, {
       outputFormat,
       ready,
       isDirect: () => usingDirect,
-      getStats: () => ({ mode: usingDirect ? 'direct' : 'pipe', bytes, stallCount, maxGapMs }),
+      getStats: () => ({ mode: usingDirect ? 'direct' : 'pipe', bytes, stallCount, maxGapMs, stages: { ...stages } }),
     };
   } catch (err) {
     cleanup();

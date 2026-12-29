@@ -265,6 +265,7 @@ test('pipeline logs last stderr line on unexpected exit and stays silent on abor
 
 test('pipeline retries next player client on HTTP 403 before audio starts', async () => {
   const slots = new Slots(1);
+  const successful = [];
   const logs = [];
   const calls = [];
   const children = [];
@@ -283,6 +284,7 @@ test('pipeline retries next player client on HTTP 403 before audio starts', asyn
     playerClients: ['ios_producer', 'default,-visionos'],
     retryDelayMs: 5,
     fail: () => failed++,
+    onClientReady: name => successful.push(name),
     onLog: msg => logs.push(msg),
   });
   children[0].stderr.write('ERROR: unable to download video data: HTTP Error 403: Forbidden\n');
@@ -294,7 +296,9 @@ test('pipeline retries next player client on HTTP 403 before audio starts', asyn
   assert.ok(calls[2].args.includes('youtube:player_client=default,-visionos'));
   assert.match(logs[0], /^\[yt-dlp\] retrying with default,-visionos after:/);
 
+  assert.deepEqual(successful, []);
   children[1].stdout.write(Buffer.alloc(4));
+  assert.deepEqual(successful, ['default,-visionos']);
   children[2].emit('close', 0);
   await wait(10);
   children[1].emit('close', 0);

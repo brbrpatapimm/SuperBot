@@ -298,8 +298,18 @@ export function resetYtDlpCache({ clearCooldown = false } = {}) {
   if (clearCooldown) lastFailureAt = 0;
 }
 
-export async function resolveYtDlp({ autoDownload = true } = {}) {
-  if (cached) return cached;
+const probes = new Map();
+
+export function resolveYtDlp({ autoDownload = true } = {}) {
+  if (cached) return Promise.resolve(cached);
+  if (!probes.has(autoDownload)) {
+    const task = locateYtDlp(autoDownload).finally(() => probes.delete(autoDownload));
+    probes.set(autoDownload, task);
+  }
+  return probes.get(autoDownload);
+}
+
+async function locateYtDlp(autoDownload) {
 
   const configured = config.ytDlpPath;
   const isDefault = configured === 'yt-dlp';

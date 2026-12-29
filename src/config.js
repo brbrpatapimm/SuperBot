@@ -21,6 +21,9 @@ export const config = {
   queueDb: process.env.QUEUE_DB?.trim() || 'data/superbot.sqlite',
   maxSearches: parsePositiveInt(process.env.MAX_SEARCHES, 3, 1, 32),
   maxStreams: parsePositiveInt(process.env.MAX_STREAMS, 4, 1, 64),
+  maxAudioStarts: parsePositiveInt(process.env.MAX_AUDIO_STARTS, 2, 1, 32),
+  innerTubeDirect: process.env.INNERTUBE_DIRECT === '1',
+  inlineVolume: process.env.INLINE_VOLUME === '1',
   nowPlayingBannerUrl: (process.env.NOWPLAYING_BANNER_URL ?? "").trim(),
 };
 

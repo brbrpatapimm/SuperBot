@@ -55,8 +55,15 @@ All variables are listed in `.env.example`:
 
 - `MAX_SEARCHES` (default `3`) limits concurrent yt-dlp searches.
 - `MAX_STREAMS` (default `4`) limits simultaneous audio pipelines.
+- `MAX_AUDIO_STARTS` (default `2`) limits pipelines starting up until their initial buffer is ready. The effective limit never exceeds `MAX_STREAMS`.
+- `INNERTUBE_DIRECT` (default `0`) enables direct InnerTube audio when set to `1`. Leave it off on hosts that return HTTP 403 for those streams. Metadata lookup still uses InnerTube.
+- `INLINE_VOLUME` (default `0`) enables immediate volume changes with `1`. This uses PCM and software encoding, so check CPU usage before enabling it on a shared host. At `0`, changes apply on the next track and compatible direct stereo Opus streams can bypass encoding at 100% volume without seeking.
 - `QUEUE_DB` (default `data/superbot.sqlite`) must be writable and persistent.
 - `DATABASE_URL` selects PostgreSQL instead of SQLite. Use a dedicated database with TLS and certificate verification. The bot creates `superbot_sessions` on first use.
+
+Playback logs separate `kind=request`, `kind=recovery`, `kind=transition` and `kind=resume`. Stage times use the start of that operation. A `Lead` suffix means the stage completed before the transition. `firstAudio` measures FFmpeg output and `playing` records the Discord player state. Neither measures when a listener hears audio.
+
+The `[perf] playback` summary covers the last 200 attempts per category since startup. It reports p95 for successful starts, with failed starts counted separately. `ack` measures the initial Discord response. Player metrics begin counting attempts when the player receives a track, so they exclude metadata and voice failures before enqueue. Skips and cancellations before playback are excluded. A successful start does not imply uninterrupted playback.
 
 ## Session recovery
 

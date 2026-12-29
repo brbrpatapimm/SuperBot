@@ -7,8 +7,9 @@ import {
 } from "@discordjs/voice";
 import { buildNowPlayingPayload } from "./ui.js";
 import { config } from "./config.js";
-import { createPrewarmPipeline, invalidateDirectAudioUrl, prefetchDirectAudioUrl, resolveYouTube, spawnAudioPipeline } from './youtube.js';
+import { createPrewarmPipeline, invalidateDirectAudioUrl, prefetchDirectAudioUrl, resolveYouTube, spawnAudioPipeline, streams } from './youtube.js';
 import { connectVoice, formatVoicePing } from './voice.js';
+import { playbackMetrics } from './playback-metrics.js';
 
 const MAX_CONSECUTIVE_FAILURES = 5;
 const PREFETCH_LEAD_SEC = 65;
@@ -23,6 +24,17 @@ export function formatDuration(totalSec) {
     return `${hours}:${String(minutes).padStart(2, "0")}:${String(seconds).padStart(2, "0")}`;
   }
   return `${minutes}:${String(seconds).padStart(2, "0")}`;
+}
+
+export async function resolveSpotifyAudio(track, signal) {
+  if (track?.url || track?.source !== 'spotify' || !track.query) return;
+  const resolved = await resolveYouTube(track.query, track.requestedBy, 1, signal);
+  signal?.throwIfAborted();
+  const match = resolved.tracks[0];
+  if (!match?.url) throw new Error(`Could not find YouTube audio for "${track.title}".`);
+  track.url = match.url;
+  if (!track.durationSec) track.durationSec = match.durationSec;
+  if (!track.thumbnail) track.thumbnail = match.thumbnail;
 }
 
 export class GuildQueue {
@@ -90,6 +102,11 @@ export class GuildQueue {
       if (state.resource !== this.activeResource) return;
       const attempt = this.attempt;
       if (!attempt) return;
+      if (!attempt.startRecorded && attempt.kind) {
+        attempt.startRecorded = true;
+        playbackMetrics.record(attempt.kind, Date.now() - attempt.startedAt);
+      }
+      this.startPrefetchTimer();
       if (attempt.announced) {
         if (attempt.bufferStartedAt != null) {
           const waitMs = Date.now() - attempt.bufferStartedAt;
@@ -104,8 +121,12 @@ export class GuildQueue {
       attempt.announced = true;
       if (attempt.startedAt) {
         const elapsed = Date.now() - attempt.startedAt;
-        const firstAudio = attempt.firstAudioMs != null ? ` firstAudio=${attempt.firstAudioMs}ms` : '';
-        console.log(`[play] ${this.guildId} playing=${elapsed}ms${firstAudio}`);
+        const stats = attempt.getStats?.();
+        const stages = Object.entries(stats?.stages ?? {}).filter(([key]) => key !== 'startedAt')
+          .map(([key, time]) => time < attempt.startedAt
+            ? `${key}Lead=${attempt.startedAt - time}ms`
+            : `${key}=${time - attempt.startedAt}ms`).join(' ');
+        console.log(`[play] ${this.guildId} kind=${attempt.kind} mode=${stats?.mode ?? 'unknown'} playing=${elapsed}ms ${stages}`);
       }
       this.announce(this.current);
     });
@@ -129,15 +150,41 @@ export class GuildQueue {
     }
   }
 
+  startPrefetchTimer() {
+    if (this.prefetchTimer || this.paused || !this.current?.durationSec || this.destroyed) return;
+    this.prefetchTimer = setInterval(() => this.maybePrefetchNext(), 2000);
+    this.prefetchTimer.unref();
+    this.maybePrefetchNext();
+  }
+
+  stopPrefetchTimer() {
+    clearInterval(this.prefetchTimer);
+    this.prefetchTimer = null;
+  }
+
   maybePrefetchNext() {
-    if (this.destroyed || this.paused || !this.current || !this.attempt) return;
-    const durationSec = Number(this.current.durationSec) || 0;
-    if (durationSec <= 0) return;
-    if (durationSec - this.position > PREFETCH_LEAD_SEC) return;
-    const next = this.loopMode === 'track' ? this.current : this.tracks[0];
-    if (!next?.url || this.attempt.prefetchedUrl === next.url) return;
-    this.attempt.prefetchedUrl = next.url;
-    prefetchDirectAudioUrl(next.url, { allowYtDlpFallback: true });
+    const attempt = this.attempt;
+    if (this.destroyed || this.paused || !this.current?.durationSec || !attempt) return;
+    const left = this.current.durationSec - this.position;
+    if (left > PREFETCH_LEAD_SEC) return;
+    const next = this.loopMode === 'track' ? this.current
+      : this.tracks[0] ?? (this.loopMode === 'queue' ? this.current : null);
+    if (this.prewarm && !this.prewarm.matches(next?.url, 0, this.volume)) this.clearPrewarm();
+    if (!next) return;
+    const signal = attempt.controller.signal;
+    if (!next.url && next.source === 'spotify' && attempt.spotifyLookup !== next) {
+      attempt.spotifyLookup = next;
+      void resolveSpotifyAudio(next, signal).then(() => {
+        if (attempt === this.attempt && next.url) this.maybePrefetchNext();
+      }).catch(() => {}); // Playback retries a failed speculative lookup.
+    }
+    if (!next.url) return;
+    if (left <= 8 && left > 0 && streams.used < streams.limit && !this.prewarm) {
+      this.prewarmTrack(next);
+    } else if (left > 8 && attempt.prefetchedUrl !== next.url) {
+      attempt.prefetchedUrl = next.url;
+      prefetchDirectAudioUrl(next.url, { allowYtDlpFallback: true, signal });
+    }
   }
 
   startPanelTimer() {
@@ -148,7 +195,6 @@ export class GuildQueue {
         this.clearPanelTimer();
         return;
       }
-      this.maybePrefetchNext();
       void this.refreshPanel();
     }, 20_000);
     this.panelTimer.unref?.();
@@ -219,6 +265,7 @@ export class GuildQueue {
   }
 
   cleanupActiveStream() {
+    this.stopPrefetchTimer();
     const previous = this.attempt;
     this.attempt = null;
     this.activeResource = null;
@@ -267,6 +314,7 @@ export class GuildQueue {
 
   finish(reason) {
     if (this.destroyed || (!this.attempt && !(reason === 'skip' && this.paused))) return;
+    const transitionStartedAt = Date.now();
     const track = this.current;
     const played = this.activeResource?.playbackDuration ?? 0;
     if (reason === 'end' && played === 0 && this.attempt?.usedDirect && !this.attempt.retriedDirect) {
@@ -275,6 +323,9 @@ export class GuildQueue {
     }
     const finalReason = reason === 'end' && played === 0 ? 'error' : reason;
     const activeAttempt = this.attempt;
+    if (finalReason === 'error' && activeAttempt?.kind && !activeAttempt.startRecorded) {
+      playbackMetrics.record(activeAttempt.kind, null);
+    }
     if (activeAttempt && !activeAttempt.loggedSummary && (activeAttempt.announced || played > 0 || finalReason === 'error')) {
       activeAttempt.loggedSummary = true;
       const stats = activeAttempt.getStats?.();
@@ -308,7 +359,7 @@ export class GuildQueue {
     } else if (reason === 'skip' && this.loopMode === 'queue' && this.tracks.length) {
       this.tracks.push(track);
     }
-    this.playNext();
+    this.playNext('transition', transitionStartedAt);
   }
 
   retryDirectFallback(attempt) {
@@ -317,14 +368,15 @@ export class GuildQueue {
     if (this.current.url) invalidateDirectAudioUrl(this.current.url);
     console.warn(`[play] ${this.guildId} direct stream failed at ${resumeAt}s, retrying via yt-dlp pipe`);
     const wasAnnounced = Boolean(attempt.announced);
+    this.clearPrewarm();
     this.cleanupActiveStream();
     this.offset = resumeAt;
     this.paused = false;
     this.persist();
     const nextAttempt = {
       controller: new AbortController(),
-      startedAt: Date.now(),
-      firstAudioMs: null,
+      startedAt: wasAnnounced ? Date.now() : attempt.startedAt,
+      kind: wasAnnounced ? 'retry' : attempt.kind,
       announced: wasAnnounced,
       retriedDirect: true,
       skipDirect: true,
@@ -334,6 +386,7 @@ export class GuildQueue {
     this.playTrack(this.current, nextAttempt).catch(error => {
       if (this.attempt !== nextAttempt) return;
       if (error.code === 'BUSY') {
+        playbackMetrics.record(nextAttempt.kind, null);
         console.warn(`[play] ${this.guildId} direct fallback busy`);
         this.safeSend('All audio slots are busy. Use /resume to retry.');
         this.paused = true;
@@ -347,20 +400,22 @@ export class GuildQueue {
     return true;
   }
 
-  playNext() {
+  playNext(kind = 'resume', startedAt = Date.now()) {
     if (this.destroyed || this.attempt || this.paused) return;
     this.clearIdleTimer();
     this.current ??= this.tracks.shift() ?? null;
     this.persist();
     if (!this.current) {
+      this.clearPrewarm();
       this.scheduleIdleDisconnect('Queue finished');
       return;
     }
-    const attempt = { controller: new AbortController(), startedAt: Date.now(), firstAudioMs: null };
+    const attempt = { controller: new AbortController(), startedAt, kind };
     this.attempt = attempt;
     this.playTrack(this.current, attempt).catch(error => {
       if (this.attempt !== attempt) return;
       if (error.code === 'BUSY') {
+        playbackMetrics.record(attempt.kind, null);
         console.warn(`[play] ${this.guildId} audio slots busy`);
         this.safeSend('All audio slots are busy. Use /resume to retry.');
         this.paused = true;
@@ -376,17 +431,7 @@ export class GuildQueue {
   async playTrack(track, attempt) {
     const signal = attempt.controller.signal;
     // Resolve Spotify tracks lazily so loading a playlist does not burst YouTube requests.
-    if (!track.url && track.source === "spotify" && track.query) {
-      const resolved = await resolveYouTube(track.query, track.requestedBy, 1, signal);
-      signal.throwIfAborted();
-      const match = resolved.tracks[0];
-      if (!match?.url) {
-        throw new Error(`Could not find YouTube audio for "${track.title}".`);
-      }
-      track.url = match.url;
-      if (!track.durationSec) track.durationSec = match.durationSec;
-      if (!track.thumbnail) track.thumbnail = match.thumbnail;
-    }
+    if (!track.url && track.source === 'spotify') await resolveSpotifyAudio(track, signal);
 
     if (this.destroyed) return;
     if (!track.url) throw new Error(`Missing audio URL for "${track.title}".`);
@@ -398,14 +443,10 @@ export class GuildQueue {
       skipDirect: Boolean(attempt.skipDirect),
       paused: () => this.paused || this.player.state.status === AudioPlayerStatus.AutoPaused,
       onLog: message => console.warn(`[${this.guildId}] ${message}`),
-      onFirstChunk: elapsedMs => {
-        if (attempt.firstAudioMs == null) {
-          attempt.firstAudioMs = elapsedMs ?? (attempt.startedAt ? Date.now() - attempt.startedAt : null);
-        }
-      },
+      startedAt: attempt.startedAt,
       fail: info => {
         if (this.attempt !== attempt) return;
-        if ((info?.fromDirect || attempt.usedDirect) && !attempt.retriedDirect) {
+        if ((info?.fromDirect ?? attempt.usedDirect) && !attempt.retriedDirect) {
           this.retryDirectFallback(attempt);
           return;
         }
@@ -424,7 +465,8 @@ export class GuildQueue {
       }
     }
     const { stream, cleanup, outputFormat, ready, isDirect, getStats } = prewarmed ?? await spawnAudioPipeline(track.url, pipelineOpts);
-    attempt.usedDirect = Boolean(isDirect?.());
+    // A direct decoder can switch to a pipe after the resource is attached.
+    Object.defineProperty(attempt, 'usedDirect', { configurable: true, get: () => Boolean(isDirect?.()) });
     attempt.getStats = getStats ?? null;
     if (this.attempt !== attempt) {
       cleanup();
@@ -488,6 +530,8 @@ export class GuildQueue {
   pause() {
     if (this.paused || !this.player.pause(true)) return false;
     this.paused = true;
+    this.stopPrefetchTimer();
+    this.clearPrewarm();
     this.clearPanelTimer();
     this.persist();
     void this.refreshPanel({ state: 'paused' });
@@ -502,6 +546,7 @@ export class GuildQueue {
     else {
       this.persist();
       this.startPanelTimer();
+      this.startPrefetchTimer();
       void this.refreshPanel({ state: 'playing' });
     }
     return true;

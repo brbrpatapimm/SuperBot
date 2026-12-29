@@ -2,8 +2,8 @@ import http from 'node:http';
 import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { setTimeout as wait } from 'node:timers/promises';
 import { config } from './config.js';
-import { checkAudio, resolveFfmpegPath, streams, searches } from './youtube.js';
-import { resolveYtDlp } from './yt-dlp.js';
+import { playbackMetrics } from './playback-metrics.js';
+import { checkAudio, warmupAudioTools, streams, searches } from './youtube.js';
 
 export function monitor(client, music) {
   let audio = false;
@@ -17,8 +17,7 @@ export function monitor(client, music) {
   } else {
     // Defer pre-warm slightly so Discord login and recovery do not spike CPU together.
     warmup = setTimeout(() => {
-      void resolveYtDlp().catch(() => {});
-      void resolveFfmpegPath().catch(() => {});
+      if (!music.closing && !streams.used && !searches.used) void warmupAudioTools();
     }, 5000);
     warmup.unref();
   }
@@ -28,6 +27,8 @@ export function monitor(client, music) {
   let lastLagLogAt = 0;
   const checkpoint = setInterval(() => {
     music.checkpoint();
+    const playback = playbackMetrics.report();
+    if (playback) console.log('[perf] playback ' + JSON.stringify(playback));
     const p95Ms = Math.round(loopDelay.percentile(95) / 1e6);
     const maxMs = Math.round(loopDelay.max / 1e6);
     loopDelay.reset();
