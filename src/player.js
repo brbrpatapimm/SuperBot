@@ -7,7 +7,7 @@ import {
 } from "@discordjs/voice";
 import { buildNowPlayingPayload } from "./ui.js";
 import { config } from "./config.js";
-import { invalidateDirectAudioUrl, prefetchDirectAudioUrl, resolveYouTube, spawnAudioPipeline } from './youtube.js';
+import { createPrewarmPipeline, invalidateDirectAudioUrl, prefetchDirectAudioUrl, resolveYouTube, spawnAudioPipeline } from './youtube.js';
 import { connectVoice, formatVoicePing } from './voice.js';
 
 const MAX_CONSECUTIVE_FAILURES = 5;
@@ -53,6 +53,7 @@ export class GuildQueue {
     this.panelTimer = null;
     this.lastTrack = null;
     this.advancedExpanded = false;
+    this.prewarm = null;
     this.player.on(AudioPlayerStatus.Idle, old => {
       if (old?.resource && old.resource === this.activeResource) this.finish('end');
     });
@@ -390,16 +391,16 @@ export class GuildQueue {
     if (this.destroyed) return;
     if (!track.url) throw new Error(`Missing audio URL for "${track.title}".`);
 
-    const { stream, cleanup, outputFormat, ready, isDirect, getStats } = await spawnAudioPipeline(track.url, {
+    const pipelineOpts = {
       signal,
       offset: this.offset,
       volume: this.volume,
       skipDirect: Boolean(attempt.skipDirect),
       paused: () => this.paused || this.player.state.status === AudioPlayerStatus.AutoPaused,
       onLog: message => console.warn(`[${this.guildId}] ${message}`),
-      onFirstChunk: () => {
-        if (attempt.startedAt && attempt.firstAudioMs == null) {
-          attempt.firstAudioMs = Date.now() - attempt.startedAt;
+      onFirstChunk: elapsedMs => {
+        if (attempt.firstAudioMs == null) {
+          attempt.firstAudioMs = elapsedMs ?? (attempt.startedAt ? Date.now() - attempt.startedAt : null);
         }
       },
       fail: info => {
@@ -410,7 +411,19 @@ export class GuildQueue {
         }
         this.finish('error');
       }
-    });
+    };
+    let prewarmed = null;
+    if (!attempt.skipDirect && this.prewarm) {
+      const candidate = this.prewarm;
+      this.prewarm = null;
+      if (candidate.matches(track.url, this.offset, this.volume)) {
+        prewarmed = await candidate.take(pipelineOpts);
+        if (prewarmed) console.log(`[play] ${this.guildId} prewarm=hit`);
+      } else {
+        candidate.cancel();
+      }
+    }
+    const { stream, cleanup, outputFormat, ready, isDirect, getStats } = prewarmed ?? await spawnAudioPipeline(track.url, pipelineOpts);
     attempt.usedDirect = Boolean(isDirect?.());
     attempt.getStats = getStats ?? null;
     if (this.attempt !== attempt) {
@@ -530,6 +543,31 @@ export class GuildQueue {
     return this.tracks.length;
   }
 
+  setPrewarm(prewarm) {
+    if (this.prewarm && this.prewarm !== prewarm) this.prewarm.cancel();
+    this.prewarm = prewarm ?? null;
+  }
+
+  prewarmTrack(track, { offset = 0, volume = this.volume } = {}) {
+    if (!track?.url || this.destroyed) return null;
+    if (this.prewarm?.matches(track.url, offset, volume)) return this.prewarm;
+    this.clearPrewarm();
+    const prewarm = createPrewarmPipeline(track.url, {
+      offset,
+      volume,
+      onLog: message => console.warn(`[${this.guildId}] ${message}`),
+    });
+    this.prewarm = prewarm;
+    return prewarm;
+  }
+
+  clearPrewarm() {
+    if (this.prewarm) {
+      this.prewarm.cancel();
+      this.prewarm = null;
+    }
+  }
+
   destroy(preserve = false, { cancelJobs = true } = {}) {
     if (this.destroyed) return;
     if (preserve && (this.current || this.tracks.length)) this.persist();
@@ -537,6 +575,7 @@ export class GuildQueue {
     clearTimeout(this.emptyTimer);
     if (cancelJobs) this.manager.jobs.cancel(this.guildId);
     this.destroyed = true;
+    this.clearPrewarm();
     this.retirePanel('stopped');
     this.clearIdleTimer();
     this.cleanupActiveStream();

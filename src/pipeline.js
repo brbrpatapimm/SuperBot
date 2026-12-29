@@ -29,10 +29,11 @@ function resolveClientSpec(entry, defaultSourceArgs) {
   return { name: null, args: defaultSourceArgs };
 }
 
-function buildDecoderArgs(seek, outputFormat, volume, inputTarget = 'pipe:0') {
+function buildDecoderArgs(seek, outputFormat, volume, inputTarget = 'pipe:0', userAgent = null) {
   const isDirect = inputTarget !== 'pipe:0';
+  const uaFlags = isDirect && userAgent ? ['-user_agent', userAgent] : [];
   const inputFlags = isDirect
-    ? ['-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '5', '-rw_timeout', '15000000', '-probesize', '64k', '-analyzeduration', '0', ...seek, '-i', inputTarget, '-vn']
+    ? ['-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '5', '-rw_timeout', '15000000', ...uaFlags, '-probesize', '64k', '-analyzeduration', '0', ...seek, '-i', inputTarget, '-vn']
     : ['-probesize', '128k', '-analyzeduration', '0', '-i', 'pipe:0', ...seek, '-vn'];
   const base = ['-loglevel', 'warning', ...inputFlags];
   const clamped = Math.min(150, Math.max(1, Math.round(Number(volume) || 100)));
@@ -86,12 +87,15 @@ export function openPipeline(source, decoder, url, slots, {
   outputFormat = 'ogg-opus',
   highWaterMark = 256 * 1024,
   directUrl = null,
+  directUserAgent = null,
+  directSource = null,
   prebufferBytes = 0,
   prebufferMs = 350,
   stallWarnMs = 2000,
   warnThrottleMs = 5000,
   now = Date.now,
   onFirstChunk = null,
+  onDirectFailure = null,
   onLog = message => console.warn(message)
 } = {}) {
   signal?.throwIfAborted();
@@ -255,7 +259,7 @@ export function openPipeline(source, decoder, url, slots, {
     const isDirect = inputTarget !== 'pipe:0';
     const proc = launch(
       decoder,
-      buildDecoderArgs(seek, outputFormat, volume, inputTarget),
+      buildDecoderArgs(seek, outputFormat, volume, inputTarget, directUserAgent),
       { windowsHide: true, stdio: [isDirect ? 'ignore' : 'pipe', 'pipe', 'pipe'] }
     );
     let stderrTail = '';
@@ -295,7 +299,9 @@ export function openPipeline(source, decoder, url, slots, {
       if (isDirect && usingDirect && !started && code !== 0) {
         usingDirect = false;
         const line = extractErrorLine(stderrTail);
-        onLog(`[ffmpeg] direct stream failed (${line || `exit ${code}`}), falling back to yt-dlp pipe`);
+        const detail = line || `exit ${code}`;
+        onDirectFailure?.({ source: directSource, line: detail });
+        onLog(`[ffmpeg] direct stream failed (${detail}), falling back to yt-dlp pipe`);
         last = now();
         activeGapLogged = false;
         try {

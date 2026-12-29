@@ -5,7 +5,13 @@ import { PassThrough } from 'node:stream';
 import { Slots } from '../src/sessions.js';
 import { openPipeline } from '../src/pipeline.js';
 import { formatVoicePing } from '../src/voice.js';
-import { selectDirectAudioUrl } from '../src/youtube.js';
+import {
+  createPrewarmPipeline,
+  isDirectAudioBlocked,
+  noteDirectAudioFailure,
+  resetDirectAudioBlock,
+  selectDirectAudioUrl,
+} from '../src/youtube.js';
 
 function fakeLaunch(calls) {
   return (bin, args, opts) => {
@@ -146,4 +152,85 @@ test('selectDirectAudioUrl picks highest bitrate https audio format and skips ci
   assert.equal(result, 'https://rr1.googlevideo.com/opus');
   assert.equal(selectDirectAudioUrl({ adaptiveFormats: [] }), null);
   assert.equal(selectDirectAudioUrl(null), null);
+});
+
+test('pipeline forwards user_agent only on direct input and notifies direct failure', () => {
+  const slots = new Slots(1);
+  const calls = [];
+  const failures = [];
+  const pipe = openPipeline('yt-dlp', 'ffmpeg', 'https://youtu.be/Rht8rS4cR1s', slots, {
+    launch: fakeLaunch(calls),
+    directUrl: 'https://rr1.googlevideo.com/videoplayback?id=test',
+    directUserAgent: 'com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip',
+    directSource: 'innertube',
+    onDirectFailure: info => failures.push(info),
+    onLog: () => {},
+  });
+  const uaIndex = calls[0].args.indexOf('-user_agent');
+  assert.ok(uaIndex >= 0);
+  assert.equal(calls[0].args[uaIndex + 1], 'com.google.android.youtube/20.10.38 (Linux; U; Android 14) gzip');
+
+  calls[0].proc.stderr.write('HTTP error 403 Forbidden\n');
+  calls[0].proc.emit('close', 1);
+
+  assert.equal(failures.length, 1);
+  assert.equal(failures[0].source, 'innertube');
+  assert.match(failures[0].line, /403 Forbidden/);
+  const fallbackFfmpeg = calls.find((c, i) => i > 0 && c.bin === 'ffmpeg');
+  assert.ok(fallbackFfmpeg);
+  assert.equal(fallbackFfmpeg.args.includes('-user_agent'), false);
+  pipe.cleanup();
+  assert.equal(slots.used, 0);
+});
+
+test('noteDirectAudioFailure blocks only on 403/Forbidden per source', () => {
+  resetDirectAudioBlock();
+  assert.equal(isDirectAudioBlocked('innertube', 1000), false);
+  assert.equal(noteDirectAudioFailure('innertube', 'timed out', 1000), false);
+  assert.equal(isDirectAudioBlocked('innertube', 1000), false);
+  assert.equal(noteDirectAudioFailure('innertube', 'HTTP error 403 Forbidden', 1000), true);
+  assert.equal(isDirectAudioBlocked('innertube', 1000 + 60_000), true);
+  assert.equal(isDirectAudioBlocked('yt-dlp', 1000 + 60_000), false);
+  assert.equal(isDirectAudioBlocked('innertube', 1000 + 11 * 60_000), false);
+  resetDirectAudioBlock();
+});
+
+test('createPrewarmPipeline reuses launched pipe and cancels cleanly when unused', async () => {
+  let cleaned = 0;
+  let aborted = false;
+  let capturedOnFirstChunk = null;
+  let seenFirstAudioMs = null;
+  const url = 'https://www.youtube.com/watch?v=Rht8rS4cR1s';
+  const prewarm = createPrewarmPipeline(url, {
+    offset: 12,
+    volume: 80,
+    launcher: async (_url, opts) => {
+      opts.signal.addEventListener('abort', () => { aborted = true; }, { once: true });
+      capturedOnFirstChunk = opts.onFirstChunk;
+      return { cleanup: () => { cleaned += 1; } };
+    },
+  });
+  assert.equal(prewarm.matches(url, 12, 80), true);
+  assert.equal(prewarm.matches(url, 0, 80), false);
+  await new Promise(resolve => setImmediate(resolve));
+  capturedOnFirstChunk();
+  const pipe = await prewarm.take({
+    onFirstChunk: ms => { seenFirstAudioMs = ms; },
+  });
+  assert.ok(pipe);
+  assert.equal(typeof seenFirstAudioMs, 'number');
+  assert.equal(aborted, false);
+
+  const unused = createPrewarmPipeline(url, {
+    offset: 0,
+    volume: 100,
+    launcher: async (_url, opts) => {
+      opts.signal.addEventListener('abort', () => { aborted = true; }, { once: true });
+      return { cleanup: () => { cleaned += 1; } };
+    },
+  });
+  await new Promise(resolve => setImmediate(resolve));
+  unused.cancel();
+  assert.equal(aborted, true);
+  assert.equal(cleaned, 1);
 });

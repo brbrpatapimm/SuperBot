@@ -22,7 +22,10 @@ const YOUTUBE_FETCH_HEADERS = {
 
 const DIRECT_URL_TTL_MS = 90_000;
 const DIRECT_URL_CACHE_MAX = 32;
+const DIRECT_403_COOLDOWN_MS = 10 * 60_000;
 const directUrlCache = new Map();
+let innerTubeBlockedUntil = 0;
+let ytDlpDirectBlockedUntil = 0;
 
 let cachedFfmpegPath = null;
 let ffmpegProbePromise = null;
@@ -460,25 +463,62 @@ function pruneDirectUrlCache() {
   }
 }
 
+export function isDirectAudioBlocked(source = 'innertube', now = Date.now()) {
+  if (source === 'yt-dlp') return now < ytDlpDirectBlockedUntil;
+  return now < innerTubeBlockedUntil;
+}
+
+export function noteDirectAudioFailure(source, detail, now = Date.now()) {
+  if (!/\b403\b|forbidden/i.test(String(detail ?? ''))) return false;
+  const until = now + DIRECT_403_COOLDOWN_MS;
+  if (source === 'yt-dlp') {
+    if (ytDlpDirectBlockedUntil < now) {
+      console.warn(`[direct] skipping yt-dlp direct audio for ${Math.round(DIRECT_403_COOLDOWN_MS / 60_000)}m after: ${String(detail).slice(0, 120)}`);
+    }
+    ytDlpDirectBlockedUntil = until;
+  } else {
+    if (innerTubeBlockedUntil < now) {
+      console.warn(`[direct] skipping innertube direct audio for ${Math.round(DIRECT_403_COOLDOWN_MS / 60_000)}m after: ${String(detail).slice(0, 120)}`);
+    }
+    innerTubeBlockedUntil = until;
+  }
+  return true;
+}
+
+export function resetDirectAudioBlock() {
+  innerTubeBlockedUntil = 0;
+  ytDlpDirectBlockedUntil = 0;
+}
+
 export function invalidateDirectAudioUrl(videoUrl) {
   if (!videoUrl) return;
   directUrlCache.delete(videoUrl);
   directUrlCache.delete(canonicalizeVideoUrl(videoUrl));
 }
 
+function makeDirectEntry(url, source) {
+  if (!url) return null;
+  if (typeof url === 'object' && url.url) return url;
+  return {
+    url,
+    source,
+    userAgent: source === 'innertube' ? INNERTUBE_ANDROID_HEADERS['User-Agent'] : null,
+  };
+}
 
-
-function cacheDirectAudioUrl(videoUrl, directUrl) {
-  if (!videoUrl || !directUrl) return;
+function cacheDirectAudioUrl(videoUrl, directUrl, source = 'innertube') {
+  if (!videoUrl || !directUrl || isDirectAudioBlocked(source)) return;
+  const entry = makeDirectEntry(directUrl, source);
   const key = canonicalizeVideoUrl(videoUrl);
   pruneDirectUrlCache();
   directUrlCache.set(key, {
-    promise: Promise.resolve(directUrl),
+    promise: Promise.resolve(entry),
     expiresAt: Date.now() + DIRECT_URL_TTL_MS,
   });
 }
 
 async function fetchInnerTubeDirectAudioUrl(videoUrl) {
+  if (isDirectAudioBlocked('innertube')) return null;
   const videoId = extractYouTubeVideoId(videoUrl);
   if (!videoId) return null;
   const startedAt = Date.now();
@@ -495,7 +535,7 @@ async function fetchInnerTubeDirectAudioUrl(videoUrl) {
       return null;
     }
     console.log('[innertube] direct url ok in ' + (Date.now() - startedAt) + 'ms');
-    return directUrl;
+    return makeDirectEntry(directUrl, 'innertube');
   } catch (err) {
     console.warn('[innertube] direct url failed in ' + (Date.now() - startedAt) + 'ms: ' + String(err?.message ?? err).slice(0, 160));
     return null;
@@ -503,6 +543,7 @@ async function fetchInnerTubeDirectAudioUrl(videoUrl) {
 }
 
 async function fetchDirectAudioUrl(ytDlpPath, videoUrl) {
+  if (isDirectAudioBlocked('yt-dlp')) return null;
   const startedAt = Date.now();
   try {
     const { stdout } = await execute(
@@ -535,7 +576,7 @@ async function fetchDirectAudioUrl(ytDlpPath, videoUrl) {
       console.warn('[yt-dlp] direct url non-https protocol (' + parsed.protocol + ') in ' + (Date.now() - startedAt) + 'ms');
       return null;
     }
-    return parsed.href;
+    return makeDirectEntry(parsed.href, 'yt-dlp');
   } catch (err) {
     const elapsed = Date.now() - startedAt;
     const stderrLine = String(err?.stderr ?? '').trim().split(/\r?\n/).filter(Boolean).pop();
@@ -551,20 +592,20 @@ function getOrStartDirectAudioUrl(videoUrl, { allowYtDlpFallback = false } = {})
   const key = canonicalizeVideoUrl(videoUrl);
   const existing = directUrlCache.get(key);
   if (existing && existing.expiresAt > Date.now()) {
-    return existing.promise;
+    return existing.promise.then(entry => (entry && isDirectAudioBlocked(entry.source) ? null : entry));
   }
   pruneDirectUrlCache();
   const promise = fetchInnerTubeDirectAudioUrl(videoUrl)
-    .then(async url => {
-      if (url || !allowYtDlpFallback) return url;
+    .then(async entry => {
+      if (entry || !allowYtDlpFallback || isDirectAudioBlocked('yt-dlp')) return entry;
       const ytDlp = await resolveYtDlp();
       return fetchDirectAudioUrl(ytDlp.path, videoUrl);
     })
-    .then(url => {
-      if (!url && directUrlCache.get(key)?.promise === promise) {
+    .then(entry => {
+      if (!entry && directUrlCache.get(key)?.promise === promise) {
         directUrlCache.delete(key);
       }
-      return url;
+      return entry;
     })
     .catch(() => {
       if (directUrlCache.get(key)?.promise === promise) {
@@ -599,6 +640,10 @@ async function resolveDirectAudioUrl(ytDlpPath, videoUrl, signal) {
   return awaitWithSignal(getOrStartDirectAudioUrl(videoUrl), signal);
 }
 
+export function warmupAudioTools() {
+  return Promise.allSettled([resolveFfmpegPath(), resolveYtDlp()]);
+}
+
 export async function spawnAudioPipeline(videoUrl, options = {}) {
   if (!isYouTubeUrl(videoUrl)) throw Error('Invalid audio URL.');
   const { skipDirect = false, ...pipelineOptions } = options;
@@ -610,16 +655,111 @@ export async function spawnAudioPipeline(videoUrl, options = {}) {
   pipelineOptions.signal?.throwIfAborted();
   // Resolve a direct HTTPS URL first so Python exits before FFmpeg streams audio;
   // falls back to yt-dlp pipe with multi-client retry if extraction or direct fetch fails.
+  const bothBlocked = isDirectAudioBlocked('innertube') && isDirectAudioBlocked('yt-dlp');
   const directWaitStart = Date.now();
-  const directUrl = skipDirect ? null : await resolveDirectAudioUrl(ytDlp.path, videoUrl, pipelineOptions.signal);
-  if (!skipDirect) console.log(`[play] direct=${Boolean(directUrl)} wait=${Date.now() - directWaitStart}ms`);
+  const directEntry = (skipDirect || bothBlocked) ? null : await resolveDirectAudioUrl(ytDlp.path, videoUrl, pipelineOptions.signal);
+  if (!skipDirect && !bothBlocked) console.log(`[play] direct=${Boolean(directEntry)} wait=${Date.now() - directWaitStart}ms`);
   pipelineOptions.signal?.throwIfAborted();
+  const callerOnDirectFailure = pipelineOptions.onDirectFailure;
   return openPipeline(ytDlp.path, binary, videoUrl, streams, {
     ...pipelineOptions,
-    directUrl,
+    directUrl: directEntry?.url ?? null,
+    directUserAgent: directEntry?.userAgent ?? null,
+    directSource: directEntry?.source ?? null,
+    onDirectFailure: info => {
+      noteDirectAudioFailure(info?.source, info?.line);
+      callerOnDirectFailure?.(info);
+    },
     prebufferBytes: 4 * 1024,
     prebufferMs: 150,
     sourceArgs: ytDlp.args,
     playerClients: [{ client: 'ios_producer', sourceArgs: [] }, 'default,-visionos', 'web_embedded'],
   });
+}
+
+export function createPrewarmPipeline(videoUrl, {
+  offset = 0,
+  volume = 100,
+  onLog = message => console.warn(message),
+  launcher = spawnAudioPipeline,
+} = {}) {
+  if (!videoUrl || !isYouTubeUrl(videoUrl)) return null;
+  const controller = new AbortController();
+  const startedAt = Date.now();
+  let cancelled = false;
+  let consumed = false;
+  let settledPipe = null;
+  let failed = false;
+  let failureInfo = null;
+  let firstAudioMs = null;
+  const callbacks = {
+    paused: () => false,
+    fail: info => { failed = true; failureInfo = info; },
+    onFirstChunk: null,
+    onLog,
+  };
+  const promise = Promise.resolve().then(() => launcher(videoUrl, {
+    signal: controller.signal,
+    offset,
+    volume,
+    paused: () => callbacks.paused(),
+    onLog: message => callbacks.onLog(message),
+    onFirstChunk: () => {
+      if (firstAudioMs == null) firstAudioMs = Date.now() - startedAt;
+      callbacks.onFirstChunk?.(firstAudioMs);
+    },
+    fail: info => {
+      callbacks.fail(info);
+    },
+  })).then(pipe => {
+    if (cancelled) {
+      pipe?.cleanup?.();
+      return null;
+    }
+    settledPipe = pipe;
+    return pipe;
+  }, err => {
+    if (!cancelled) {
+      failed = true;
+      failureInfo = err;
+    }
+    return null;
+  });
+
+  return {
+    url: videoUrl,
+    offset,
+    volume,
+    startedAt,
+    get firstAudioMs() { return firstAudioMs; },
+    get failed() { return failed; },
+    get failureInfo() { return failureInfo; },
+    matches(url, nextOffset, nextVolume) {
+      return !cancelled && !consumed && this.url === url && this.offset === nextOffset && this.volume === nextVolume;
+    },
+    async take({ signal, paused, fail, onFirstChunk, onLog: nextOnLog } = {}) {
+      if (cancelled || consumed) return null;
+      consumed = true;
+      if (nextOnLog) callbacks.onLog = nextOnLog;
+      if (paused) callbacks.paused = paused;
+      if (onFirstChunk) callbacks.onFirstChunk = onFirstChunk;
+      if (fail) callbacks.fail = fail;
+      const pipe = await awaitWithSignal(promise, signal);
+      if (!pipe || cancelled || failed) {
+        if (pipe && cancelled) pipe.cleanup?.();
+        return null;
+      }
+      if (firstAudioMs != null) callbacks.onFirstChunk?.(firstAudioMs);
+      return pipe;
+    },
+    cancel() {
+      if (cancelled || consumed) return;
+      cancelled = true;
+      controller.abort();
+      if (settledPipe) {
+        settledPipe.cleanup?.();
+        settledPipe = null;
+      }
+    },
+  };
 }

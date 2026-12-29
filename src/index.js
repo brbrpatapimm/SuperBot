@@ -17,7 +17,7 @@ import {
 import { config, validateBotConfig } from "./config.js";
 import { formatDuration } from './player.js';
 import { isSpotifyInput, resolveSpotify } from "./spotify.js";
-import { extractYouTubeVideoId, isYouTubeUrl, looksLikeUrl, prefetchDirectAudioUrl, resolveYouTube } from "./youtube.js";
+import { createPrewarmPipeline, extractYouTubeVideoId, isYouTubeUrl, looksLikeUrl, prefetchDirectAudioUrl, resolveYouTube, warmupAudioTools } from "./youtube.js";
 
 validateBotConfig();
 
@@ -79,6 +79,15 @@ async function handlePlay(interaction, queryOverride) {
   const id = interaction.guildId;
   const job = music.reserve(id, memberChannel.id);
   const valid = () => interaction.member?.voice?.channelId === memberChannel.id;
+  let prewarm = null;
+  const cancelPrewarm = () => {
+    if (prewarm) {
+      prewarm.cancel();
+      prewarm = null;
+    }
+  };
+  const onJobAbort = () => cancelPrewarm();
+  job.signal.addEventListener('abort', onJobAbort, { once: true });
   try {
     await interaction.deferReply();
     job.signal.throwIfAborted();
@@ -98,7 +107,7 @@ async function handlePlay(interaction, queryOverride) {
     if (willPlayNow && !isSpotify && extractYouTubeVideoId(query)) {
       prefetchDirectAudioUrl(query);
     }
-    // Resolve metadata, prefetch direct audio URL, and join voice in parallel.
+    // Resolve metadata, pre-warm audio, and join voice in parallel.
     const resolveStartedAt = Date.now();
     const resolveTask = resolve(query, by, remaining, job.signal).then(
       res => {
@@ -112,19 +121,38 @@ async function handlePlay(interaction, queryOverride) {
         throw err;
       }
     );
-    const [resolveOutcome, attachOutcome] = await Promise.allSettled([
-      resolveTask,
-      music.attach(job, memberChannel, interaction.channel, valid),
-    ]);
-    if (resolveOutcome.status === 'rejected') {
+    const attachSettled = music.attach(job, memberChannel, interaction.channel, valid).then(
+      value => ({ status: 'fulfilled', value }),
+      reason => ({ status: 'rejected', reason })
+    );
+    let result;
+    try {
+      result = await resolveTask;
+    } catch (resolveErr) {
+      const attachOutcome = await attachSettled;
       if (attachOutcome.status === 'fulfilled') {
         const q = attachOutcome.value;
         if (!hadQueue && !q.current && !q.tracks.length) q.destroy(true, { cancelJobs: false });
       }
-      throw resolveOutcome.reason;
+      throw resolveErr;
     }
+    const first = result.tracks[0];
+    const savedPaused = Boolean(music.get(id)?.paused ?? music.saved.get(id)?.paused);
+    if (willPlayNow && !savedPaused && first?.url && first.source !== 'spotify' && !job.signal.aborted) {
+      prewarm = createPrewarmPipeline(first.url, {
+        offset: 0,
+        volume: music.get(id)?.volume ?? music.saved.get(id)?.volume ?? config.defaultVolume,
+        onLog: message => console.warn(`[${id}] ${message}`),
+      });
+    }
+    let earlyReplied = false;
+    if (willPlayNow && !savedPaused && result.tracks.length === 1 && first && !job.signal.aborted) {
+      const title = String(first.title).slice(0, 250);
+      const dur = formatDuration(first.durationSec);
+      earlyReplied = await interaction.editReply({ content: `Starting **${title}** (${dur})` }).then(() => true, () => false);
+    }
+    const attachOutcome = await attachSettled;
     if (attachOutcome.status === 'rejected') throw attachOutcome.reason;
-    const result = resolveOutcome.value;
     const queue = attachOutcome.value;
     job.signal.throwIfAborted();
     if (!valid() || queue.destroyed) throw Error('The session changed.');
@@ -138,13 +166,24 @@ async function handlePlay(interaction, queryOverride) {
       }
     }
     const info = queue.enqueue(result.tracks);
-    if (info.started) queue.playNext();
+    if (info.started) {
+      if (prewarm) {
+        job.signal.removeEventListener('abort', onJobAbort);
+        queue.setPrewarm(prewarm);
+        prewarm = null;
+      }
+      queue.playNext();
+    } else {
+      cancelPrewarm();
+    }
     job.signal.throwIfAborted();
     const label = String(result.label).slice(0, 250);
     const note = music.failed.has(id) ? ' Session storage is pending.' : '';
     job.release();
-    const first = result.tracks[0];
     const pausedNote = queue.paused ? ' Session is paused — use `/resume` to play.' : '';
+    if (earlyReplied && !queue.paused && info.started && info.addedCount === 1 && !note) {
+      return;
+    }
     if (info.addedCount === 1 && first) {
       const title = String(first.title).slice(0, 250);
       const dur = formatDuration(first.durationSec);
@@ -166,6 +205,8 @@ async function handlePlay(interaction, queryOverride) {
     if (error.name === 'AbortError' && job.signal.aborted) throw Error('Request cancelled.');
     throw error;
   } finally {
+    job.signal.removeEventListener('abort', onJobAbort);
+    cancelPrewarm();
     job.release();
   }
 }
@@ -174,6 +215,7 @@ client.once(Events.ClientReady, (readyClient) => {
   console.log(
     `SuperBot online as ${readyClient.user.tag} in ${readyClient.guilds.cache.size} server(s).`
   );
+  void warmupAudioTools();
   music.recover(readyClient).catch(err => console.error('[recovery]', err.name));
 });
 
