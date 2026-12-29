@@ -1,5 +1,5 @@
 import { spawn } from 'node:child_process';
-import { Transform } from 'node:stream';
+import { Readable, Transform } from 'node:stream';
 
 const RETRYABLE_YTDLP_ERROR = /HTTP Error 403|No video formats found|Requested format is not available/i;
 const FFMPEG_WARN_RE = /reconnect|corrupt|invalid data|truncat|non-monoton|dts|pts|buffer|underflow|overrun|drop|queue input is backward/i;
@@ -18,6 +18,12 @@ function extractErrorLine(tail) {
   return lines.at(-1) ?? '';
 }
 
+function formatExitDetail(code, signal) {
+  if (code !== null && code !== undefined) return `exit ${code}`;
+  if (signal) return `signal ${signal}`;
+  return 'exit null';
+}
+
 function resolveClientSpec(entry, defaultSourceArgs) {
   if (typeof entry === 'string') return { name: entry, args: defaultSourceArgs };
   if (entry && typeof entry === 'object') {
@@ -29,7 +35,7 @@ function resolveClientSpec(entry, defaultSourceArgs) {
   return { name: null, args: defaultSourceArgs };
 }
 
-function buildDecoderArgs(seek, outputFormat, volume, inputTarget = 'pipe:0', userAgent = null, directOpus = false) {
+function buildDecoderArgs(seek, outputFormat, volume, inputTarget = 'pipe:0', userAgent = null, directOpus = false, copyOpus = false) {
   const isDirect = inputTarget !== 'pipe:0';
   const uaFlags = isDirect && userAgent ? ['-user_agent', userAgent] : [];
   const inputFlags = isDirect
@@ -38,7 +44,7 @@ function buildDecoderArgs(seek, outputFormat, volume, inputTarget = 'pipe:0', us
   const base = ['-loglevel', 'warning', '-filter_threads', '1', '-threads', '1', ...inputFlags];
   const clamped = Math.min(150, Math.max(1, Math.round(Number(volume) || 100)));
   if (outputFormat === 'ogg-opus') {
-    if (isDirect && directOpus && clamped === 100 && !seek.length) {
+    if (((isDirect && directOpus) || copyOpus) && clamped === 100 && !seek.length) {
       return [...base, '-map', '0:a:0', '-c:a', 'copy', '-f', 'ogg', '-page_duration', '20000', 'pipe:1'];
     }
     const filter = clamped === 100
@@ -93,6 +99,7 @@ export function openPipeline(source, decoder, url, slots, {
   directUserAgent = null,
   directSource = null,
   directOpus = false,
+  directFetcher = null,
   prebufferBytes = 0,
   prebufferMs = 350,
   stallWarnMs = 2000,
@@ -114,6 +121,9 @@ export function openPipeline(source, decoder, url, slots, {
   let last = now();
   let started = false;
   let usingDirect = Boolean(directUrl);
+  let directAbort = null;
+  let directReadable = null;
+  let directFetchTimer = null;
   let bufferedBytes = 0;
   let bytes = 0;
   let stallCount = 0;
@@ -182,12 +192,22 @@ export function openPipeline(source, decoder, url, slots, {
     }
   });
 
+  function clearDirectResources() {
+    clearTimeout(directFetchTimer);
+    directFetchTimer = null;
+    directAbort?.abort();
+    directAbort = null;
+    directReadable?.destroy();
+    directReadable = null;
+  }
+
   function cleanup() {
     if (closed) return;
     closed = true;
     settleReady();
     clearInterval(timer);
     clearTimeout(retryTimer);
+    clearDirectResources();
     signal?.removeEventListener('abort', cleanup);
     input?.stdout?.unpipe();
     output?.stdin?.destroy();
@@ -208,6 +228,33 @@ export function openPipeline(source, decoder, url, slots, {
     if (closed) return;
     cleanup();
     fail(info);
+  }
+
+  function fallbackToPipe(detail, seek) {
+    if (closed || !usingDirect || started) return;
+    usingDirect = false;
+    clearDirectResources();
+    if (output) {
+      const prev = output;
+      prev._retiredDirect = true;
+      output = null;
+      prev.stdin?.destroy();
+      prev.stdout?.unpipe();
+      try { prev.kill('SIGTERM'); } catch {}
+    }
+    onDirectFailure?.({ source: directSource, line: detail });
+    onLog(`[ffmpeg] direct stream failed (${detail}), falling back to yt-dlp pipe`);
+    last = now();
+    activeGapLogged = false;
+    try {
+      input = spawnInput();
+      output = spawnOutput(seek, 'pipe:0');
+      input.stdout.pipe(output.stdin, { end: false });
+      output.stdout.pipe(stream, { end: false });
+    } catch (err) {
+      onLog(`[yt-dlp] fallback spawn error: ${err?.code ?? err?.message ?? err}`);
+      failed();
+    }
   }
 
   function spawnInput() {
@@ -268,11 +315,12 @@ export function openPipeline(source, decoder, url, slots, {
     return proc;
   }
 
-  function spawnOutput(seek, inputTarget = 'pipe:0') {
+  function spawnOutput(seek, inputTarget = 'pipe:0', { copyOpus = false, directAttempt = false } = {}) {
     const isDirect = inputTarget !== 'pipe:0';
+    const isDirectAttempt = isDirect || directAttempt;
     const proc = launch(
       decoder,
-      buildDecoderArgs(seek, outputFormat, volume, inputTarget, directUserAgent, directOpus),
+      buildDecoderArgs(seek, outputFormat, volume, inputTarget, directUserAgent, directOpus, copyOpus),
       { windowsHide: true, stdio: [isDirect ? 'ignore' : 'pipe', 'pipe', 'pipe'] }
     );
     let stderrTail = '';
@@ -298,43 +346,42 @@ export function openPipeline(source, decoder, url, slots, {
     });
     proc.stderr?.on('error', () => {});
     proc.on('error', err => {
+      if (proc._retiredDirect) return;
       if (!closed) onLog(`[ffmpeg] spawn error: ${err?.code ?? err?.message ?? err}`);
       failed({ fromDirect: usingDirect });
     });
-    proc.stdout.on('error', () => failed({ fromDirect: usingDirect }));
+    proc.stdout.on('error', () => {
+      if (proc._retiredDirect) return;
+      failed({ fromDirect: usingDirect });
+    });
     // Handle EPIPE if skip or stop closes the pipe early.
-    proc.stdin?.on('error', () => failed({ fromDirect: usingDirect }));
-    proc.once('close', code => {
+    proc.stdin?.on('error', () => {
+      if (proc._retiredDirect) return;
+      if (isDirectAttempt && usingDirect && !started) return;
+      failed({ fromDirect: usingDirect });
+    });
+    proc.once('close', (code, procSignal) => {
       children.delete(proc);
+      if (proc._retiredDirect) {
+        if (closed && !children.size) release();
+        return;
+      }
       if (closed) {
         if (!children.size) release();
         return;
       }
-      if (isDirect && usingDirect && !started) {
-        usingDirect = false;
+      const exitDetail = formatExitDetail(code, procSignal);
+      if (isDirectAttempt && usingDirect && !started) {
         const line = extractErrorLine(stderrTail);
-        const detail = /\b403\b|forbidden/i.test(stderrTail) ? 'HTTP 403 Forbidden' : line || `exit ${code}`;
-        onDirectFailure?.({ source: directSource, line: detail });
-        onLog(`[ffmpeg] direct stream failed (${detail}), falling back to yt-dlp pipe`);
-        last = now();
-        activeGapLogged = false;
-        try {
-          output = null;
-          input = spawnInput();
-          output = spawnOutput(seek, 'pipe:0');
-          input.stdout.pipe(output.stdin, { end: false });
-          output.stdout.pipe(stream, { end: false });
-        } catch (err) {
-          onLog(`[yt-dlp] fallback spawn error: ${err?.code ?? err?.message ?? err}`);
-          failed();
-        }
+        const detail = /\b403\b|forbidden/i.test(stderrTail) ? 'HTTP 403 Forbidden' : line || exitDetail;
+        fallbackToPipe(detail, seek);
         return;
       }
       if (!children.size) release();
       if (code !== 0 || !started) {
         const line = extractErrorLine(stderrTail);
-        if (isDirect && usingDirect) onDirectFailure?.({ source: directSource, line: line || `exit ${code}` });
-        if (line) onLog(`[ffmpeg] exit ${code}: ${line}`);
+        if (isDirectAttempt && usingDirect) onDirectFailure?.({ source: directSource, line: line || exitDetail });
+        if (line) onLog(`[ffmpeg] ${exitDetail}: ${line}`);
         return failed({ fromDirect: usingDirect });
       }
       if (!children.size) {
@@ -345,12 +392,70 @@ export function openPipeline(source, decoder, url, slots, {
     return proc;
   }
 
+  function spawnDirectFetch(seek) {
+    const controller = new AbortController();
+    directAbort = controller;
+    output = spawnOutput(seek, 'pipe:0', { copyOpus: directOpus, directAttempt: true });
+    output.stdout.pipe(stream, { end: false });
+    const headers = directUserAgent ? { 'User-Agent': directUserAgent } : {};
+    stages.directFetch = now();
+    directFetchTimer = setTimeout(() => controller.abort(new Error('direct fetch timeout')), 12_000);
+    directFetchTimer.unref?.();
+    Promise.resolve()
+      .then(() => directFetcher(directUrl, { signal: controller.signal, headers }))
+      .then(res => {
+        clearTimeout(directFetchTimer);
+        directFetchTimer = null;
+        if (closed || !usingDirect || controller.signal.aborted || directAbort !== controller) {
+          res?.body?.cancel?.().catch(() => {});
+          return;
+        }
+        if (!res?.ok || !res.body) {
+          const status = res?.status ?? 'error';
+          fallbackToPipe(status === 403 ? 'HTTP 403 Forbidden' : `HTTP ${status}`, seek);
+          return;
+        }
+        const body = typeof res.body.getReader === 'function' ? Readable.fromWeb(res.body) : res.body;
+        directReadable = body;
+        let gotFirst = false;
+        body.on('data', () => {
+          if (!gotFirst) {
+            gotFirst = true;
+            stages.firstByte = now();
+          }
+        });
+        body.on('error', err => {
+          if (closed || !usingDirect || signal?.aborted || directAbort !== controller) return;
+          const detail = err?.name === 'AbortError' ? 'direct fetch aborted' : (err?.message || 'direct fetch error');
+          if (!started) fallbackToPipe(detail, seek);
+          else failed({ fromDirect: true });
+        });
+        if (output?.stdin && !output.stdin.destroyed) {
+          body.pipe(output.stdin);
+        } else {
+          body.destroy();
+        }
+      })
+      .catch(err => {
+        clearTimeout(directFetchTimer);
+        directFetchTimer = null;
+        if (closed || !usingDirect || signal?.aborted || directAbort !== controller) return;
+        const detail = err?.message || err?.name || 'direct fetch failed';
+        if (!started) fallbackToPipe(detail, seek);
+        else failed({ fromDirect: true });
+      });
+  }
+
   try {
     stream.on('error', () => failed({ fromDirect: usingDirect }));
     const seek = offset > 0 ? ['-ss', String(Math.floor(offset))] : [];
     if (usingDirect) {
-      output = spawnOutput(seek, directUrl);
-      output.stdout.pipe(stream, { end: false });
+      if (directFetcher) {
+        spawnDirectFetch(seek);
+      } else {
+        output = spawnOutput(seek, directUrl, { directAttempt: true });
+        output.stdout.pipe(stream, { end: false });
+      }
     } else {
       input = spawnInput();
       output = spawnOutput(seek, 'pipe:0');

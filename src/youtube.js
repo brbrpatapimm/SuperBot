@@ -25,6 +25,7 @@ const YOUTUBE_FETCH_HEADERS = {
 const DIRECT_URL_TTL_MS = 90_000;
 const DIRECT_URL_CACHE_MAX = 32;
 const DIRECT_403_COOLDOWN_MS = 10 * 60_000;
+const DIRECT_CRASH_COOLDOWN_MS = 3 * 60_000;
 const directUrlCache = new Map();
 let innerTubeBlockedUntil = 0;
 let ytDlpDirectBlockedUntil = 0;
@@ -491,16 +492,20 @@ export function isDirectAudioBlocked(source = 'innertube', now = Date.now()) {
 }
 
 export function noteDirectAudioFailure(source, detail, now = Date.now()) {
-  if (!/\b403\b|forbidden/i.test(String(detail ?? ''))) return false;
-  const until = now + DIRECT_403_COOLDOWN_MS;
+  const text = String(detail ?? '');
+  const is403 = /\b403\b|forbidden/i.test(text);
+  const isCrash = /\bsignal\s+\w+|exit\s+null/i.test(text);
+  if (!is403 && !isCrash) return false;
+  const cooldownMs = is403 ? DIRECT_403_COOLDOWN_MS : DIRECT_CRASH_COOLDOWN_MS;
+  const until = now + cooldownMs;
   if (source === 'yt-dlp') {
     if (ytDlpDirectBlockedUntil < now) {
-      console.warn(`[direct] skipping yt-dlp direct audio for ${Math.round(DIRECT_403_COOLDOWN_MS / 60_000)}m after: ${String(detail).slice(0, 120)}`);
+      console.warn(`[direct] skipping yt-dlp direct audio for ${Math.round(cooldownMs / 60_000)}m after: ${text.slice(0, 120)}`);
     }
     ytDlpDirectBlockedUntil = until;
   } else {
     if (innerTubeBlockedUntil < now) {
-      console.warn(`[direct] skipping innertube direct audio for ${Math.round(DIRECT_403_COOLDOWN_MS / 60_000)}m after: ${String(detail).slice(0, 120)}`);
+      console.warn(`[direct] skipping innertube direct audio for ${Math.round(cooldownMs / 60_000)}m after: ${text.slice(0, 120)}`);
     }
     innerTubeBlockedUntil = until;
   }
@@ -738,6 +743,9 @@ function launchStream(ytDlp, binary, videoUrl, directEntry, pipelineOptions) {
     outputFormat: config.inlineVolume ? 'pcm' : 'ogg-opus',
     ...pipelineOptions,
     directOpus: directEntry?.opus === true,
+    directFetcher: (process.env.DIRECT_TRANSPORT === 'ffmpeg' || typeof globalThis.fetch !== 'function')
+      ? null
+      : (targetUrl, fetchOpts) => globalThis.fetch(targetUrl, fetchOpts),
     directUrl: directEntry?.url ?? null,
     directUserAgent: directEntry?.userAgent ?? null,
     directSource: directEntry?.source ?? null,
