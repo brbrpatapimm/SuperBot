@@ -121,10 +121,18 @@ export function openPipeline(source, decoder, url, slots, {
     resolveReady();
   };
   const startupLimit = offset > 0 ? Math.min(180000, startup + offset * 100) : startup;
+  const backpressureThreshold = Math.min(highWaterMark, 16 * 1024);
   let timer;
   let retryTimer;
   let input;
   let output;
+  const isBackpressured = () => (
+    started && (
+      Boolean(output?.stdout?.isPaused?.())
+      || stream.writableNeedDrain
+      || stream.readableLength + stream.writableLength >= backpressureThreshold
+    )
+  );
   const stream = new Transform({
     highWaterMark,
     transform(chunk, encoding, next) {
@@ -136,7 +144,7 @@ export function openPipeline(source, decoder, url, slots, {
           prebufferTimer = setTimeout(settleReady, prebufferMs);
           prebufferTimer.unref?.();
         }
-      } else if (!paused()) {
+      } else if (!paused() && !isBackpressured()) {
         const gap = t - last;
         if (gap > maxGapMs) maxGapMs = gap;
         if (stallWarnMs > 0 && gap >= stallWarnMs && !activeGapLogged) {
@@ -331,7 +339,7 @@ export function openPipeline(source, decoder, url, slots, {
     signal?.addEventListener('abort', cleanup, { once: true });
     timer = setInterval(() => {
       const t = now();
-      if (paused()) {
+      if (paused() || isBackpressured()) {
         last = t;
         activeGapLogged = false;
         return;
@@ -342,7 +350,8 @@ export function openPipeline(source, decoder, url, slots, {
         stallCount += 1;
         if (idle > maxGapMs) maxGapMs = idle;
         lastGapWarnAt = t;
-        onLog(`[pipeline] stalled ${idle}ms mode=${usingDirect ? 'direct' : 'pipe'}`);
+        const bufferedKb = Math.round((stream.readableLength + stream.writableLength) / 1024);
+        onLog(`[pipeline] stalled ${idle}ms mode=${usingDirect ? 'direct' : 'pipe'} buf=${bufferedKb}KB`);
       }
       if (idle >= (started ? stall : startupLimit)) failed({ fromDirect: usingDirect });
     }, interval);

@@ -7,10 +7,11 @@ import {
 } from "@discordjs/voice";
 import { buildNowPlayingPayload } from "./ui.js";
 import { config } from "./config.js";
-import { invalidateDirectAudioUrl, resolveYouTube, spawnAudioPipeline } from './youtube.js';
+import { invalidateDirectAudioUrl, prefetchDirectAudioUrl, resolveYouTube, spawnAudioPipeline } from './youtube.js';
 import { connectVoice, formatVoicePing } from './voice.js';
 
 const MAX_CONSECUTIVE_FAILURES = 5;
+const PREFETCH_LEAD_SEC = 65;
 
 export function formatDuration(totalSec) {
   const sec = Math.max(0, Math.floor(Number(totalSec) || 0));
@@ -127,6 +128,17 @@ export class GuildQueue {
     }
   }
 
+  maybePrefetchNext() {
+    if (this.destroyed || this.paused || !this.current || !this.attempt) return;
+    const durationSec = Number(this.current.durationSec) || 0;
+    if (durationSec <= 0) return;
+    if (durationSec - this.position > PREFETCH_LEAD_SEC) return;
+    const next = this.loopMode === 'track' ? this.current : this.tracks[0];
+    if (!next?.url || this.attempt.prefetchedUrl === next.url) return;
+    this.attempt.prefetchedUrl = next.url;
+    prefetchDirectAudioUrl(next.url);
+  }
+
   startPanelTimer() {
     this.clearPanelTimer();
     if (!this.nowPlayingMessage || this.destroyed || this.paused) return;
@@ -135,6 +147,7 @@ export class GuildQueue {
         this.clearPanelTimer();
         return;
       }
+      this.maybePrefetchNext();
       void this.refreshPanel();
     }, 20_000);
     this.panelTimer.unref?.();

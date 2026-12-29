@@ -25,6 +25,7 @@ const DIRECT_URL_CACHE_MAX = 32;
 const directUrlCache = new Map();
 
 let cachedFfmpegPath = null;
+let ffmpegProbePromise = null;
 export const searches = new Slots(config.maxSearches);
 export const streams = new Slots(config.maxStreams);
 
@@ -64,37 +65,47 @@ export function looksLikeUrl(input) {
 
 export async function resolveFfmpegPath() {
   if (cachedFfmpegPath) return cachedFfmpegPath;
+  if (ffmpegProbePromise) return ffmpegProbePromise;
 
-  if (config.ffmpegPath) {
-    cachedFfmpegPath = config.ffmpegPath;
-    return cachedFfmpegPath;
-  }
-
-  try {
-    const mod = await import("ffmpeg-static");
-    const bin = mod.default ?? mod;
-    if (typeof bin === "string" && bin.length > 0) {
-      const info = await stat(bin);
-      if (info.isFile() && info.size > 0) {
-        cachedFfmpegPath = bin;
-        return cachedFfmpegPath;
-      }
+  ffmpegProbePromise = (async () => {
+    if (config.ffmpegPath) {
+      cachedFfmpegPath = config.ffmpegPath;
+      return cachedFfmpegPath;
     }
-  } catch {
-    // Fall back to system ffmpeg when ffmpeg-static is missing.
-  }
+
+    try {
+      const mod = await import("ffmpeg-static");
+      const bin = mod.default ?? mod;
+      if (typeof bin === "string" && bin.length > 0) {
+        const info = await stat(bin);
+        if (info.isFile() && info.size > 0) {
+          cachedFfmpegPath = bin;
+          return cachedFfmpegPath;
+        }
+      }
+    } catch {
+      // Fall back to system ffmpeg when ffmpeg-static is missing.
+    }
+
+    try {
+      await execute('ffmpeg', ['-version'], { windowsHide: true, timeout: 12_000, killSignal: 'SIGKILL' });
+      cachedFfmpegPath = "ffmpeg";
+      return cachedFfmpegPath;
+    } catch (err) {
+      const detail = err?.killed ? 'timed out after 12000ms' : (err?.code || err?.message || 'unknown');
+      console.warn(`[ffmpeg] probe failed: ${String(detail).slice(0, 160)}`);
+    }
+
+    throw new Error(
+      "FFmpeg was not found. Install ffmpeg, install ffmpeg-static, or set FFMPEG_PATH in .env."
+    );
+  })();
 
   try {
-    await execute('ffmpeg', ['-version'], { windowsHide: true, timeout: 4000 });
-    cachedFfmpegPath = "ffmpeg";
-    return cachedFfmpegPath;
-  } catch {
-    // Fall through to report a setup error below.
+    return await ffmpegProbePromise;
+  } finally {
+    ffmpegProbePromise = null;
   }
-
-  throw new Error(
-    "FFmpeg was not found. Install ffmpeg, install ffmpeg-static, or set FFMPEG_PATH in .env."
-  );
 }
 
 async function runYtDlpJson(args, signal) {
@@ -438,7 +449,7 @@ async function fetchDirectAudioUrl(ytDlpPath, videoUrl) {
       [
         '--ignore-config',
         '--force-ipv4',
-        '--socket-timeout', '15',
+        '--socket-timeout', '8',
         '--no-warnings',
         '--no-playlist',
         '--extractor-args', 'youtube:player_client=ios_producer',
@@ -447,7 +458,7 @@ async function fetchDirectAudioUrl(ytDlpPath, videoUrl) {
         '--', videoUrl,
       ],
       {
-        timeout: 15_000,
+        timeout: 8_000,
         maxBuffer: 256 * 1024,
         windowsHide: true,
         killSignal: 'SIGKILL',

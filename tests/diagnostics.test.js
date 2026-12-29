@@ -87,6 +87,44 @@ test('pipeline prefers error line over trailing warning when ffmpeg exits non-ze
   assert.equal(slots.used, 0);
 });
 
+test('pipeline ignores backpressure in stall watchdog and warns once drained', async () => {
+  const slots = new Slots(1);
+  const calls = [];
+  const logs = [];
+  let clock = 1000;
+  let failedCalled = false;
+  const pipe = openPipeline('yt-dlp', 'ffmpeg', 'https://youtu.be/Rht8rS4cR1s', slots, {
+    launch: fakeLaunch(calls),
+    directUrl: 'https://rr1.googlevideo.com/videoplayback?id=test',
+    interval: 40,
+    stallWarnMs: 200,
+    stall: 500,
+    warnThrottleMs: 1000,
+    now: () => clock,
+    onLog: message => logs.push(message),
+    fail: () => { failedCalled = true; },
+  });
+  try {
+    const ffmpeg = calls[0].proc;
+    ffmpeg.stdout.write(Buffer.alloc(32 * 1024));
+    clock += 600;
+    await new Promise(resolve => setTimeout(resolve, 110));
+    assert.equal(failedCalled, false);
+    assert.equal(logs.filter(m => m.includes('[pipeline] stalled')).length, 0);
+
+    pipe.stream.on('data', () => {});
+    await new Promise(resolve => setTimeout(resolve, 60));
+    clock += 250;
+    await new Promise(resolve => setTimeout(resolve, 100));
+    const stalledLogs = logs.filter(m => m.includes('[pipeline] stalled'));
+    assert.equal(stalledLogs.length, 1);
+    assert.match(stalledLogs[0], /buf=0KB/);
+  } finally {
+    pipe.cleanup();
+  }
+  assert.equal(slots.used, 0);
+});
+
 test('formatVoicePing formats finite ws and udp latencies cleanly', () => {
   assert.equal(formatVoicePing({ ping: { ws: 41.6, udp: 22.1 } }), 'ws=42ms udp=22ms');
   assert.equal(formatVoicePing({ ping: { ws: 55, udp: -1 } }), 'ws=55ms');
