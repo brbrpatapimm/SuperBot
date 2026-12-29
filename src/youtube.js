@@ -673,7 +673,7 @@ function awaitWithSignal(promise, signal) {
 async function resolveDirectAudioUrl(videoUrl, signal, offset) {
   // For long seeks a seekable HTTPS input avoids decoding the whole prefix.
   const seek = offset >= 30;
-  const budget = AbortSignal.timeout(seek ? 6000 : extractor.ready ? 2800 : 1000);
+  const budget = AbortSignal.timeout(seek ? 6000 : extractor.ready ? 6200 : 1000);
   const bounded = signal ? AbortSignal.any([signal, budget]) : budget;
   try {
     return await awaitWithSignal(getOrStartDirectAudioUrl(videoUrl, {

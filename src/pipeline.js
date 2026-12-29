@@ -72,7 +72,7 @@ function buildSourceArgs(url, sourceArgs, clientName) {
     '--no-progress',
     ...sourceArgs,
     ...clientArgs,
-    '-f', 'bestaudio/best',
+    '-f', 'bestaudio[acodec=opus]/bestaudio/best',
     '--no-playlist',
     '--no-warnings',
     '-o', '-',

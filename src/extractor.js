@@ -20,7 +20,7 @@ export function parseAudioEntry(info) {
 
 // One worker per bot. Never queue foreground playback behind another lookup.
 export class AudioExtractor {
-  constructor({ launch = spawn, timeout = 2500 } = {}) {
+  constructor({ launch = spawn, timeout = 6000 } = {}) {
     this.launch = launch;
     this.timeout = timeout;
     this.retryAt = 0;

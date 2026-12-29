@@ -184,7 +184,7 @@ export class GuildQueue {
       this.prewarmTrack(next);
     } else if (left > PREWARM_LEAD_SEC + 22 && attempt.prefetchedUrl !== next.url) {
       attempt.prefetchedUrl = next.url;
-      prefetchDirectAudioUrl(next.url, { allowYtDlpFallback: true, signal });
+      prefetchDirectAudioUrl(next.url, { allowYtDlpFallback: false, signal });
     }
   }
 
@@ -575,6 +575,10 @@ export class GuildQueue {
 
   prewarmTrack(track, { offset = 0, volume = this.volume } = {}) {
     if (!track?.url || this.destroyed) return null;
+    if (!config.prewarmAudio) {
+      prefetchDirectAudioUrl(track.url, { allowYtDlpFallback: false });
+      return null;
+    }
     if (this.prewarm?.matches(track.url, offset, volume)) return this.prewarm;
     this.clearPrewarm();
     const prewarm = createPrewarmPipeline(track.url, {

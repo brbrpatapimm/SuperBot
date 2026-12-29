@@ -19,7 +19,7 @@ def run():
     options = {
         "quiet": True, "no_warnings": True, "noplaylist": True,
         "cachedir": False, "source_address": "0.0.0.0",
-        "socket_timeout": 3, "retries": 0, "extractor_retries": 0,
+        "socket_timeout": 5, "retries": 0, "extractor_retries": 0,
         "extractor_args": {"youtube": {"player_client": ["ios_producer"]}},
         "format": "bestaudio[protocol=https][acodec=opus]/bestaudio[protocol=https]",
     }
