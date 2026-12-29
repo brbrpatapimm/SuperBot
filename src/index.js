@@ -82,7 +82,9 @@ async function handlePlay(interaction, queryOverride) {
   const job = music.reserve(id, memberChannel.id);
   const valid = () => interaction.member?.voice?.channelId === memberChannel.id;
   let prewarm = null;
+  const preparation = new AbortController();
   const cancelPrewarm = () => {
+    preparation.abort();
     if (prewarm) {
       prewarm.cancel();
       prewarm = null;
@@ -98,6 +100,7 @@ async function handlePlay(interaction, queryOverride) {
       console.log(`[play] ${id} ack=${elapsed}ms`);
       return null;
     }, error => {
+      cancelPrewarm();
       playbackMetrics.record('ack', null);
       return error;
     });
@@ -134,13 +137,36 @@ async function handlePlay(interaction, queryOverride) {
         console.log(`[play] ${id} attached=${Date.now() - startedAt}ms`);
         return { status: 'fulfilled', value };
       },
-      reason => ({ status: 'rejected', reason })
+      reason => {
+        cancelPrewarm();
+        return { status: 'rejected', reason };
+      }
     );
     let result;
     try {
-      const [resolved, replyError] = await Promise.all([resolveTask, acknowledgement]);
+      result = await resolveTask;
+      // Only the first reservation may warm audio while voice and Discord are pending.
+      await job.wait();
+      const first = result.tracks[0];
+      const canWarm = () => {
+        const q = music.get(id);
+        const saved = music.saved.get(id);
+        return willPlayNow && !preparation.signal.aborted && valid() &&
+          !q?.destroyed && !q?.current && !saved?.current && !q?.paused &&
+          !saved?.paused && !q?.tracks.length && !saved?.tracks.length;
+      };
+      if (canWarm() && first?.source === 'spotify' && !first.url) {
+        await resolveSpotifyAudio(first, preparation.signal).catch(() => {});
+      }
+      if (canWarm() && first?.url) {
+        prewarm = createPrewarmPipeline(first.url, {
+          offset: 0,
+          volume: music.get(id)?.volume ?? music.saved.get(id)?.volume ?? config.defaultVolume,
+          onLog: message => console.warn(`[${id}] ${message}`),
+        });
+      }
+      const replyError = await acknowledgement;
       if (replyError) throw replyError;
-      result = resolved;
     } catch (resolveErr) {
       const attachOutcome = await attachSettled;
       if (attachOutcome.status === 'fulfilled') {
@@ -150,17 +176,6 @@ async function handlePlay(interaction, queryOverride) {
       throw resolveErr;
     }
     const first = result.tracks[0];
-    const savedPaused = Boolean(music.get(id)?.paused ?? music.saved.get(id)?.paused);
-    if (willPlayNow && !savedPaused && first?.source === 'spotify') {
-      await resolveSpotifyAudio(first, job.signal).catch(() => {});
-    }
-    if (willPlayNow && !savedPaused && first?.url && !job.signal.aborted) {
-      prewarm = createPrewarmPipeline(first.url, {
-        offset: 0,
-        volume: music.get(id)?.volume ?? music.saved.get(id)?.volume ?? config.defaultVolume,
-        onLog: message => console.warn(`[${id}] ${message}`),
-      });
-    }
     const attachOutcome = await attachSettled;
     if (attachOutcome.status === 'rejected') throw attachOutcome.reason;
     const queue = attachOutcome.value;

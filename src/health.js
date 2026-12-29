@@ -3,11 +3,16 @@ import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { setTimeout as wait } from 'node:timers/promises';
 import { config } from './config.js';
 import { playbackMetrics } from './playback-metrics.js';
-import { checkAudio, warmupAudioTools, streams, searches } from './youtube.js';
+import { checkAudio, streams, searches } from './youtube.js';
 
 export function monitor(client, music) {
   let audio = false;
-  const probe = async () => { audio = await checkAudio(); };
+  let lastAudio;
+  const probe = async () => {
+    audio = await checkAudio();
+    if (audio !== lastAudio) console.log('[health] audio=' + audio);
+    lastAudio = audio;
+  };
   // Skip periodic yt-dlp --version subprocess spawns when no HTTP health endpoint is enabled.
   let checks = null;
   let warmup = null;
@@ -17,7 +22,7 @@ export function monitor(client, music) {
   } else {
     // Defer pre-warm slightly so Discord login and recovery do not spike CPU together.
     warmup = setTimeout(() => {
-      if (!music.closing && !streams.used && !searches.used) void warmupAudioTools();
+      if (!music.closing && !streams.used && !searches.used) void probe();
     }, 5000);
     warmup.unref();
   }
