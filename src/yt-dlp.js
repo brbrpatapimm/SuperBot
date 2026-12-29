@@ -126,7 +126,7 @@ async function probeBinary(binary) {
       args.push('--remote-components', 'ejs:github');
     }
   }
-  return { path: binary, args };
+  return { path: binary, args, probedAt: Date.now() };
 }
 
 async function fetchWithTimeout(url, init = {}, timeoutMs = METADATA_TIMEOUT_MS) {

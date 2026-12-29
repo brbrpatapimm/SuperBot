@@ -30,6 +30,8 @@ let ytDlpDirectBlockedUntil = 0;
 
 let cachedFfmpegPath = null;
 let ffmpegProbePromise = null;
+let ffmpegProbedAt = 0;
+let audioCheck = null;
 export const searches = new Slots(config.maxSearches);
 export const streams = new Slots(config.maxStreams);
 const starts = new AudioStarts(Math.min(config.maxAudioStarts, config.maxStreams));
@@ -95,6 +97,7 @@ export async function resolveFfmpegPath() {
 
     try {
       await execute('ffmpeg', ['-version'], { windowsHide: true, timeout: 12_000, killSignal: 'SIGKILL' });
+      ffmpegProbedAt = Date.now();
       cachedFfmpegPath = "ffmpeg";
       return cachedFfmpegPath;
     } catch (err) {
@@ -159,11 +162,22 @@ async function runYtDlpJson(args, signal) {
   } finally { release(); }
 }
 
-export async function checkAudio() {
+export function checkAudio() {
+  audioCheck ??= checkAudioBinaries().finally(() => { audioCheck = null; });
+  return audioCheck;
+}
+
+async function checkAudioBinaries() {
   const opts = { timeout: 15_000, windowsHide: true, killSignal: 'SIGKILL' };
   try {
     const [binary, ytDlp] = await Promise.all([resolveFfmpegPath(), resolveYtDlp()]);
-    await Promise.all([execute(binary, ['-version'], opts), execute(ytDlp.path, ['--version'], opts)]);
+    // Reuse a fresh version check from binary discovery. File metadata alone
+    // does not qualify, so a persisted probe still gets checked on boot.
+    const cutoff = Date.now() - 15_000;
+    const checks = [];
+    if (ffmpegProbedAt < cutoff) checks.push(execute(binary, ['-version'], opts));
+    if (!(ytDlp.probedAt >= cutoff)) checks.push(execute(ytDlp.path, ['--version'], opts));
+    await Promise.all(checks);
     return true;
   } catch {
     return false;
