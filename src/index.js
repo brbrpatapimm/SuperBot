@@ -116,7 +116,6 @@ async function handlePlay(interaction, queryOverride) {
     }
     const source = isSpotify ? 'spotify' : 'youtube';
     const resolve = isSpotify ? resolveSpotify : resolveYouTube;
-    const hadQueue = Boolean(music.get(id));
     const willPlayNow = !music.get(id)?.current && !music.saved.get(id)?.current;
     // Start metadata and voice while Discord acknowledges the request.
     // Commit the queue only after the acknowledgement succeeds.
@@ -168,11 +167,8 @@ async function handlePlay(interaction, queryOverride) {
       const replyError = await acknowledgement;
       if (replyError) throw replyError;
     } catch (resolveErr) {
-      const attachOutcome = await attachSettled;
-      if (attachOutcome.status === 'fulfilled') {
-        const q = attachOutcome.value;
-        if (!hadQueue && !q.current && !q.tracks.length) q.destroy(true, { cancelJobs: false });
-      }
+      // Finish the voice reservation in FIFO order, even if the song lookup failed.
+      await attachSettled;
       throw resolveErr;
     }
     const first = result.tracks[0];
@@ -242,31 +238,23 @@ client.once(Events.ClientReady, (readyClient) => {
 });
 
 client.on(Events.VoiceStateUpdate, (oldState, newState) => {
+  if (newState.id !== client.user?.id) return;
   const guild = newState.guild ?? oldState.guild;
   const queue = music.get(guild.id);
   if (!queue || !queue.voiceChannelId) return;
 
   // Retain the session if the bot disconnects from voice.
-  if (
-    newState.id === client.user?.id &&
-    oldState.channelId &&
-    !newState.channelId
-  ) {
+  if (oldState.channelId === queue.voiceChannelId && !newState.channelId) {
     queue.destroy(true);
     return;
   }
 
   // Track the new channel when the bot is moved.
-  if (newState.id === client.user?.id && newState.channelId) {
+  if (newState.channelId && newState.channelId !== queue.voiceChannelId) {
     queue.voiceChannelId = newState.channelId;
     if (queue.current || queue.tracks.length) queue.persist();
   }
 
-  const channel = guild.channels.cache.get(queue.voiceChannelId);
-  if (!channel || !("members" in channel)) return;
-
-  const humans = channel.members.filter((m) => !m.user.bot).size;
-  queue.setEmpty(humans === 0);
 });
 
 client.on(Events.InteractionCreate, async (interaction) => {

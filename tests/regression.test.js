@@ -62,10 +62,8 @@ test('stop cancels pending work and removes stored state', async t => {
   assert.deepEqual(store.all(), []);
 });
 
-test('skip while loading ignores late rejection and keeps empty-room deadline', async t => {
-  const { q } = setup(t);
-  q.setEmpty(true);
-  const timer = q.emptyTimer;
+test('skip while loading ignores late rejection and stays in voice after the last skip', async t => {
+  const { q, manager } = setup(t);
   let reject;
   q.playTrack = track => track.title === 'first' ? new Promise((_, fail) => { reject = fail; }) : Promise.resolve();
   q.enqueue([song('first'), song('second')]);
@@ -77,21 +75,57 @@ test('skip while loading ignores late rejection and keeps empty-room deadline', 
   assert(old.controller.signal.aborted);
   assert.equal(q.current.title, 'second');
   assert.equal(q.consecutiveFailures, 0);
-  assert.equal(q.emptyTimer, timer);
   q.setLoopMode('queue');
   q.skip();
   assert.equal(q.current, null);
   assert.equal(q.tracks.length, 0);
+  assert.equal(manager.get('g'), q);
+  assert.equal(q.destroyed, false);
 });
 
-test('five consecutive playback failures stop this guild only', t => {
+test('idle voice survives a day without holding audio and reuses the connection until manual stop', async t => {
+  const { q, manager, store } = setup(t);
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval'] });
+  let leaves = 0, cleaned = 0, cancelled = 0;
+  const connection = q.connection = { state: { status: 'ready' }, destroy() { leaves++; } };
+  q.enqueue([song('first')]);
+  q.playNext();
+  q.activeResource = { playbackDuration: 300000 };
+  q.activeCleanup = () => cleaned++;
+  q.startPrefetchTimer();
+  q.setPrewarm({ cancel() { cancelled++; } });
+  q.finish('end');
+  t.mock.timers.tick(86400000);
+  assert.deepEqual([cleaned, cancelled, leaves], [1, 1, 0]);
+  assert.deepEqual(store.all(), []);
+  assert.equal(q.prefetchTimer, null);
+  assert.equal(q.attempt, null);
+  assert.equal(q.activeResource, null);
+  assert.equal(manager.get('g'), q);
+  await q.connect({ id: 'v' });
+  assert.equal(q.connection, connection);
+  assert(q.enqueue([song('again')]).started);
+  q.playNext();
+  assert.equal(q.current.title, 'again');
+  await manager.stop('g');
+  assert.equal(leaves, 1);
+});
+
+test('five consecutive playback failures clear only this queue and retain voice', t => {
   const { manager, q } = setup(t);
   const other = manager.reserve('other', 'room');
   q.enqueue(Array.from({length: 6}, (_, i) => song(String(i))));
   q.playNext();
   for (let i = 0; i < 5; i++) q.player.emit('error', Error('simulated'));
-  assert(q.destroyed);
-  assert.equal(q.consecutiveFailures, 5);
+  assert.equal(q.destroyed, false);
+  assert.equal(manager.get('g'), q);
+  assert.equal(manager.saved.has('g'), false);
+  assert.equal(q.tracks.length, 0);
+  assert.equal(q.current, null);
+  assert.equal(q.consecutiveFailures, 0);
+  assert(q.enqueue([song('retry')]).started);
+  q.playNext();
+  assert.equal(q.current.title, 'retry');
   assert(!other.signal.aborted);
   other.release();
 });

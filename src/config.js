@@ -14,7 +14,6 @@ export const config = {
   spotifyClientSecret: (process.env.SPOTIFY_CLIENT_SECRET ?? "").trim(),
   ytDlpPath: (process.env.YT_DLP_PATH ?? "yt-dlp").trim() || "yt-dlp",
   ffmpegPath: (process.env.FFMPEG_PATH ?? "").trim(),
-  idleDisconnectMs: parsePositiveInt(process.env.IDLE_DISCONNECT_MS, 180_000, 15_000, 3_600_000),
   maxQueueSize: parsePositiveInt(process.env.MAX_QUEUE_SIZE, 100, 1, 500),
   defaultVolume: parsePositiveInt(process.env.DEFAULT_VOLUME, 50, 1, 150),
   port: parsePositiveInt(process.env.PORT, 0, 0, 65535),

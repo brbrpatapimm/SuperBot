@@ -103,7 +103,6 @@ export class MusicManager {
         throw Error('The session or voice channel changed.');
       }
       if (text) q.textChannel = text;
-      q.setEmpty(false);
       const state = fresh && this.saved.get(id);
       if (state) {
         q.current = state.current ? { ...state.current } : null;

@@ -55,7 +55,6 @@ export class GuildQueue {
     this.loopMode = "off"; // "off" | "track" | "queue"
     this.activeResource = null;
     this.activeCleanup = null;
-    this.idleTimer = null;
     this.destroyed = false;
     this.consecutiveFailures = 0;
     this.offset = 0;
@@ -251,19 +250,6 @@ export class GuildQueue {
     if (!this.destroyed) this.manager.save(this);
   }
 
-  setEmpty(empty) {
-    if (!empty) {
-      clearTimeout(this.emptyTimer);
-      this.emptyTimer = null;
-    } else if (!this.emptyTimer) {
-      this.emptyTimer = setTimeout(() => {
-        this.safeSend('No listeners remain. Leaving the voice channel.');
-        this.destroy();
-      }, config.idleDisconnectMs);
-      this.emptyTimer.unref();
-    }
-  }
-
   cleanupActiveStream() {
     this.stopPrefetchTimer();
     const previous = this.attempt;
@@ -275,25 +261,7 @@ export class GuildQueue {
     this.player.stop(true);
   }
 
-  clearIdleTimer() {
-    if (this.idleTimer) {
-      clearTimeout(this.idleTimer);
-      this.idleTimer = null;
-    }
-  }
-
-  scheduleIdleDisconnect(reason = "Queue is empty") {
-    this.clearIdleTimer();
-    this.idleTimer = setTimeout(() => {
-      if (this.destroyed) return;
-      this.safeSend(`${reason}. Leaving the voice channel.`);
-      this.destroy();
-    }, config.idleDisconnectMs);
-    this.idleTimer.unref();
-  }
-
   enqueue(newTracks) {
-    this.clearIdleTimer();
     const available = Math.max(0, config.maxQueueSize - this.tracks.length);
     if (available === 0) {
       throw new Error(`Queue is full (maximum ${config.maxQueueSize} tracks).`);
@@ -354,9 +322,8 @@ export class GuildQueue {
     if (reason === 'error') {
       this.safeSend('Playback failed. Check the source and audio tools.');
       if (++this.consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
-        this.safeSend('Stopping playback after five consecutive failures.');
-        this.destroy();
-        return;
+        this.safeSend('Queue cleared after five consecutive failures. Staying in voice.');
+        this.tracks.length = 0;
       }
     } else if (reason === 'end') {
       this.consecutiveFailures = 0;
@@ -408,12 +375,13 @@ export class GuildQueue {
 
   playNext(kind = 'resume', startedAt = Date.now()) {
     if (this.destroyed || this.attempt || this.paused) return;
-    this.clearIdleTimer();
     this.current ??= this.tracks.shift() ?? null;
     this.persist();
     if (!this.current) {
       this.clearPrewarm();
-      this.scheduleIdleDisconnect('Queue finished');
+      this.consecutiveFailures = 0;
+      this.lastTrack = null;
+      console.log(`[voice] ${this.guildId} idle, staying connected`);
       return;
     }
     const attempt = { controller: new AbortController(), startedAt, kind };
@@ -623,12 +591,10 @@ export class GuildQueue {
     if (this.destroyed) return;
     if (preserve && (this.current || this.tracks.length)) this.persist();
     else if (!preserve) this.manager.clear(this.guildId);
-    clearTimeout(this.emptyTimer);
     if (cancelJobs) this.manager.jobs.cancel(this.guildId);
     this.destroyed = true;
     this.clearPrewarm();
     this.retirePanel('stopped');
-    this.clearIdleTimer();
     this.cleanupActiveStream();
     this.tracks = [];
     this.current = null;

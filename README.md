@@ -4,7 +4,7 @@ SuperBot plays YouTube audio and Spotify track, album, or playlist links inside 
 
 ## Quick Start
 
-You need Node.js 24 or newer, `yt-dlp`, and FFmpeg. If system FFmpeg is missing, the bot falls back to the optional `ffmpeg-static` package.
+You need Node.js 24 or newer, `yt-dlp`, and FFmpeg. The bot supports both system FFmpeg and the optional `ffmpeg-static` package.
 
 ```sh
 git clone https://github.com/brbrpatapimm/SuperBot.git
@@ -31,7 +31,7 @@ Before running the last two commands, add `DISCORD_TOKEN` and `DISCORD_CLIENT_ID
 - `/play <query>`: search YouTube by title, play a YouTube video or playlist URL, or load a Spotify track, album, or playlist link (`open.spotify.com`, `spotify.link`, `spoti.fi`, or `spotify:` URI).
 - `/pause` and `/resume`: pause or resume the current track.
 - `/skip`: advance past the current track.
-- `/stop`: stop playback, clear the queue, and leave the voice channel.
+- `/stop`: stop playback, clear the queue, and leave the voice channel, including when idle.
 - `/queue [page]`: show the current track and up to 10 upcoming tracks per page, plus current volume and loop mode.
 - `/nowplaying`: show details for the current track.
 - `/volume <level>`: set playback volume from `1` to `150` using logarithmic scaling.
@@ -47,8 +47,7 @@ All variables are listed in `.env.example`:
 - `DISCORD_GUILD_ID` (optional): register slash commands immediately in one server instead of globally.
 - `SPOTIFY_CLIENT_ID` and `SPOTIFY_CLIENT_SECRET` (optional): required only for Spotify links and URIs.
 - `YT_DLP_PATH` (default `yt-dlp`): custom path to the `yt-dlp` binary.
-- `FFMPEG_PATH` (optional): custom path to FFmpeg. If unset, the bot checks `ffmpeg` in `PATH` and then `ffmpeg-static`.
-- `IDLE_DISCONNECT_MS` (default `180000`, range `15000` to `3600000`): wait time before leaving after the queue ends or the voice channel has no human listeners.
+- `FFMPEG_PATH` (optional): custom path to FFmpeg. If unset, the bot checks `ffmpeg-static` and then `ffmpeg` in `PATH`.
 - `MAX_QUEUE_SIZE` (default `100`, range `1` to `500`): maximum queued tracks per server.
 - `DEFAULT_VOLUME` (default `50`, range `1` to `150`): starting volume percentage.
 - `PORT` (optional, range `0` to `65535`): when set above `0`, starts an HTTP server on `0.0.0.0` serving `/` and `/health` with JSON status (`200` when ready, `503` while starting).
@@ -66,6 +65,8 @@ Playback logs separate `kind=request`, `kind=recovery`, `kind=transition` and `k
 The `[perf] playback` summary covers the last 200 attempts per category since startup. It reports p95 for successful starts, with failed starts counted separately. `ack` measures the initial Discord response. Player metrics begin counting attempts when the player receives a track, so they exclude metadata and voice failures before enqueue. Skips and cancellations before playback are excluded. A successful start does not imply uninterrupted playback.
 
 ## Session recovery
+
+After joining, SuperBot stays connected when the last listener leaves, the queue ends, or the final track is skipped. Playback continues in an empty room. Five consecutive failures clear the queue and leave voice connected. The next `/play` in that room reuses the connection. Use `/stop` to leave before switching rooms. Discord can still remove the bot, and a shutdown or restart ends idle connections. The old `IDLE_DISCONNECT_MS` setting is ignored.
 
 Run one instance per database. Queue changes are saved per server and progress is checkpointed every 15 seconds. After a restart the bot only rejoins a channel with a human listener and voice permissions. Paused sessions stay paused. Use `/resume` in the original channel to recover a waiting session, or `/stop` to delete it. Seeking through a pipe may take time for long tracks. Live streams return to the live edge.
 
