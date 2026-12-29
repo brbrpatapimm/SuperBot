@@ -8,7 +8,7 @@ import {
 import { buildNowPlayingPayload } from "./ui.js";
 import { config } from "./config.js";
 import { invalidateDirectAudioUrl, resolveYouTube, spawnAudioPipeline } from './youtube.js';
-import { connectVoice } from './voice.js';
+import { connectVoice, formatVoicePing } from './voice.js';
 
 const MAX_CONSECUTIVE_FAILURES = 5;
 
@@ -64,10 +64,41 @@ export class GuildQueue {
       }
       this.finish('error');
     });
+    this.player.on(AudioPlayerStatus.Buffering, (oldState, newState) => {
+      if (newState.resource !== this.activeResource) return;
+      const attempt = this.attempt;
+      if (!attempt || !attempt.announced || oldState?.status !== AudioPlayerStatus.Playing) return;
+      attempt.bufferCount = (attempt.bufferCount ?? 0) + 1;
+      const now = Date.now();
+      attempt.bufferStartedAt = now;
+      if (now - (attempt.lastBufferWarnAt ?? 0) >= 5000) {
+        attempt.lastBufferWarnAt = now;
+        const ping = formatVoicePing(this.connection);
+        console.warn(`[play] ${this.guildId} buffering #${attempt.bufferCount} at=${this.position}s${ping ? ` ${ping}` : ''}`);
+      }
+    });
+    this.player.on(AudioPlayerStatus.AutoPaused, (oldState, newState) => {
+      if (newState.resource !== this.activeResource) return;
+      const attempt = this.attempt;
+      if (!attempt || !attempt.announced || oldState?.status !== AudioPlayerStatus.Playing) return;
+      attempt.autoPausedCount = (attempt.autoPausedCount ?? 0) + 1;
+      console.warn(`[play] ${this.guildId} autopaused #${attempt.autoPausedCount} at=${this.position}s`);
+    });
     this.player.on(AudioPlayerStatus.Playing, (_, state) => {
       if (state.resource !== this.activeResource) return;
       const attempt = this.attempt;
-      if (!attempt || attempt.announced) return;
+      if (!attempt) return;
+      if (attempt.announced) {
+        if (attempt.bufferStartedAt != null) {
+          const waitMs = Date.now() - attempt.bufferStartedAt;
+          attempt.bufferStartedAt = null;
+          attempt.bufferTotalMs = (attempt.bufferTotalMs ?? 0) + waitMs;
+          if (waitMs >= 1000) {
+            console.warn(`[play] ${this.guildId} resumed after ${waitMs}ms buffering`);
+          }
+        }
+        return;
+      }
       attempt.announced = true;
       if (attempt.startedAt) {
         const elapsed = Date.now() - attempt.startedAt;
@@ -228,13 +259,26 @@ export class GuildQueue {
       this.retryDirectFallback(this.attempt);
       return;
     }
+    const finalReason = reason === 'end' && played === 0 ? 'error' : reason;
+    const activeAttempt = this.attempt;
+    if (activeAttempt && !activeAttempt.loggedSummary && (activeAttempt.announced || played > 0 || finalReason === 'error')) {
+      activeAttempt.loggedSummary = true;
+      const stats = activeAttempt.getStats?.();
+      const mode = stats?.mode ?? (activeAttempt.usedDirect ? 'direct' : 'pipe');
+      const bufCount = activeAttempt.bufferCount ?? 0;
+      const bufMs = activeAttempt.bufferTotalMs ?? 0;
+      const autoPause = activeAttempt.autoPausedCount ?? 0;
+      const stallPart = stats ? ` stalls=${stats.stallCount} maxGap=${stats.maxGapMs}ms kb=${Math.round(stats.bytes / 1024)}` : '';
+      const ping = formatVoicePing(this.connection);
+      console.log(`[play] ${this.guildId} summary reason=${finalReason} mode=${mode} played=${Math.round(played / 1000)}s buf=${bufCount} bufMs=${bufMs} autoPause=${autoPause}${stallPart}${ping ? ` ${ping}` : ''}`);
+    }
     this.lastTrack = track;
     this.retirePanel('ended');
     this.cleanupActiveStream();
     this.current = null;
     this.offset = 0;
     this.paused = false;
-    if (reason === 'end' && played === 0) reason = 'error';
+    reason = finalReason;
     if (played >= 10_000) this.consecutiveFailures = 0;
     if (reason === 'error') {
       this.safeSend('Playback failed. Check the source and audio tools.');
@@ -333,12 +377,13 @@ export class GuildQueue {
     if (this.destroyed) return;
     if (!track.url) throw new Error(`Missing audio URL for "${track.title}".`);
 
-    const { stream, cleanup, outputFormat, ready, isDirect } = await spawnAudioPipeline(track.url, {
+    const { stream, cleanup, outputFormat, ready, isDirect, getStats } = await spawnAudioPipeline(track.url, {
       signal,
       offset: this.offset,
       volume: this.volume,
       skipDirect: Boolean(attempt.skipDirect),
       paused: () => this.paused || this.player.state.status === AudioPlayerStatus.AutoPaused,
+      onLog: message => console.warn(`[${this.guildId}] ${message}`),
       onFirstChunk: () => {
         if (attempt.startedAt && attempt.firstAudioMs == null) {
           attempt.firstAudioMs = Date.now() - attempt.startedAt;
@@ -354,6 +399,7 @@ export class GuildQueue {
       }
     });
     attempt.usedDirect = Boolean(isDirect?.());
+    attempt.getStats = getStats ?? null;
     if (this.attempt !== attempt) {
       cleanup();
       return;

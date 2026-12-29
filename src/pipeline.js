@@ -2,10 +2,20 @@ import { spawn } from 'node:child_process';
 import { Transform } from 'node:stream';
 
 const RETRYABLE_YTDLP_ERROR = /HTTP Error 403|No video formats found|Requested format is not available/i;
+const FFMPEG_WARN_RE = /reconnect|corrupt|invalid data|truncat|non-monoton|dts|pts|buffer|underflow|overrun|drop|queue input is backward/i;
+const FFMPEG_ERR_RE = /error|fail|invalid|forbidden|timed?\s*out|denied|\b(?:403|404|429|5\d\d)\b/i;
 
 function appendTail(prev, chunk) {
   const next = prev + String(chunk);
   return next.length > 2048 ? next.slice(-2048) : next;
+}
+
+function extractErrorLine(tail) {
+  const lines = tail.split(/\r?\n/).map(line => line.trim()).filter(Boolean);
+  for (let i = lines.length - 1; i >= 0; i -= 1) {
+    if (FFMPEG_ERR_RE.test(lines[i])) return lines[i];
+  }
+  return lines.at(-1) ?? '';
 }
 
 function resolveClientSpec(entry, defaultSourceArgs) {
@@ -24,7 +34,7 @@ function buildDecoderArgs(seek, outputFormat, volume, inputTarget = 'pipe:0') {
   const inputFlags = isDirect
     ? ['-reconnect', '1', '-reconnect_streamed', '1', '-reconnect_delay_max', '5', '-rw_timeout', '15000000', '-probesize', '64k', '-analyzeduration', '0', ...seek, '-i', inputTarget, '-vn']
     : ['-probesize', '128k', '-analyzeduration', '0', '-i', 'pipe:0', ...seek, '-vn'];
-  const base = ['-loglevel', 'error', ...inputFlags];
+  const base = ['-loglevel', 'warning', ...inputFlags];
   const clamped = Math.min(150, Math.max(1, Math.round(Number(volume) || 100)));
   if (outputFormat === 'ogg-opus') {
     const filter = clamped === 100
@@ -78,6 +88,9 @@ export function openPipeline(source, decoder, url, slots, {
   directUrl = null,
   prebufferBytes = 0,
   prebufferMs = 350,
+  stallWarnMs = 2000,
+  warnThrottleMs = 5000,
+  now = Date.now,
   onFirstChunk = null,
   onLog = message => console.warn(message)
 } = {}) {
@@ -87,10 +100,16 @@ export function openPipeline(source, decoder, url, slots, {
   const clients = playerClients.length > 0 ? playerClients : [null];
   let clientIndex = 0;
   let closed = false;
-  let last = Date.now();
+  let last = now();
   let started = false;
   let usingDirect = Boolean(directUrl);
   let bufferedBytes = 0;
+  let bytes = 0;
+  let stallCount = 0;
+  let maxGapMs = 0;
+  let lastGapWarnAt = 0;
+  let lastFfmpegWarnAt = 0;
+  let activeGapLogged = false;
   let readySettled = false;
   let prebufferTimer;
   let resolveReady;
@@ -109,6 +128,7 @@ export function openPipeline(source, decoder, url, slots, {
   const stream = new Transform({
     highWaterMark,
     transform(chunk, encoding, next) {
+      const t = now();
       if (!started) {
         started = true;
         onFirstChunk?.();
@@ -116,10 +136,22 @@ export function openPipeline(source, decoder, url, slots, {
           prebufferTimer = setTimeout(settleReady, prebufferMs);
           prebufferTimer.unref?.();
         }
+      } else if (!paused()) {
+        const gap = t - last;
+        if (gap > maxGapMs) maxGapMs = gap;
+        if (stallWarnMs > 0 && gap >= stallWarnMs && !activeGapLogged) {
+          stallCount += 1;
+          if (t - lastGapWarnAt >= warnThrottleMs) {
+            lastGapWarnAt = t;
+            onLog(`[pipeline] slow chunk gap=${gap}ms mode=${usingDirect ? 'direct' : 'pipe'}`);
+          }
+        }
       }
+      activeGapLogged = false;
+      bytes += chunk.length;
       bufferedBytes += chunk.length;
       if (bufferedBytes >= prebufferBytes) settleReady();
-      last = Date.now();
+      last = t;
       next(null, chunk);
     },
     flush(done) {
@@ -181,12 +213,12 @@ export function openPipeline(source, decoder, url, slots, {
         if (!started && clientIndex + 1 < clients.length && RETRYABLE_YTDLP_ERROR.test(stderrTail)) {
           if (output?.stdin) proc.stdout.unpipe(output.stdin);
           const nextClient = resolveClientSpec(clients[++clientIndex], sourceArgs);
-          last = Date.now();
+          last = now();
           onLog(`[yt-dlp] retrying with ${nextClient.name ?? 'default'} after: ${line || `exit ${code}`}`);
           retryTimer = setTimeout(() => {
             retryTimer = null;
             if (closed) return;
-            last = Date.now();
+            last = now();
             try {
               spawnInput();
             } catch (err) {
@@ -219,8 +251,25 @@ export function openPipeline(source, decoder, url, slots, {
       { windowsHide: true, stdio: [isDirect ? 'ignore' : 'pipe', 'pipe', 'pipe'] }
     );
     let stderrTail = '';
+    let stderrLineBuf = '';
     children.add(proc);
-    proc.stderr?.on('data', chunk => { stderrTail = appendTail(stderrTail, chunk); });
+    proc.stderr?.on('data', chunk => {
+      const text = String(chunk);
+      stderrTail = appendTail(stderrTail, text);
+      stderrLineBuf += text;
+      const lines = stderrLineBuf.split(/\r?\n/);
+      stderrLineBuf = lines.pop() ?? '';
+      if (stderrLineBuf.length > 1024) stderrLineBuf = stderrLineBuf.slice(-1024);
+      for (const raw of lines) {
+        const line = raw.trim();
+        if (!line || !FFMPEG_WARN_RE.test(line)) continue;
+        const t = now();
+        if (!closed && t - lastFfmpegWarnAt >= warnThrottleMs) {
+          lastFfmpegWarnAt = t;
+          onLog(`[ffmpeg] warn: ${line.slice(0, 180)}`);
+        }
+      }
+    });
     proc.stderr?.on('error', () => {});
     proc.on('error', err => {
       if (!closed) onLog(`[ffmpeg] spawn error: ${err?.code ?? err?.message ?? err}`);
@@ -237,9 +286,10 @@ export function openPipeline(source, decoder, url, slots, {
       }
       if (isDirect && usingDirect && !started && code !== 0) {
         usingDirect = false;
-        const line = stderrTail.trim().split('\n').pop();
+        const line = extractErrorLine(stderrTail);
         onLog(`[ffmpeg] direct stream failed (${line || `exit ${code}`}), falling back to yt-dlp pipe`);
-        last = Date.now();
+        last = now();
+        activeGapLogged = false;
         try {
           output = null;
           input = spawnInput();
@@ -254,7 +304,7 @@ export function openPipeline(source, decoder, url, slots, {
       }
       if (!children.size) release();
       if (code !== 0 || !started) {
-        const line = stderrTail.trim().split('\n').pop();
+        const line = extractErrorLine(stderrTail);
         if (line) onLog(`[ffmpeg] exit ${code}: ${line}`);
         return failed({ fromDirect: usingDirect });
       }
@@ -280,11 +330,31 @@ export function openPipeline(source, decoder, url, slots, {
     }
     signal?.addEventListener('abort', cleanup, { once: true });
     timer = setInterval(() => {
-      if (paused()) last = Date.now();
-      else if (Date.now() - last >= (started ? stall : startupLimit)) failed({ fromDirect: usingDirect });
+      const t = now();
+      if (paused()) {
+        last = t;
+        activeGapLogged = false;
+        return;
+      }
+      const idle = t - last;
+      if (started && stallWarnMs > 0 && idle >= stallWarnMs && !activeGapLogged && t - lastGapWarnAt >= warnThrottleMs) {
+        activeGapLogged = true;
+        stallCount += 1;
+        if (idle > maxGapMs) maxGapMs = idle;
+        lastGapWarnAt = t;
+        onLog(`[pipeline] stalled ${idle}ms mode=${usingDirect ? 'direct' : 'pipe'}`);
+      }
+      if (idle >= (started ? stall : startupLimit)) failed({ fromDirect: usingDirect });
     }, interval);
     timer.unref();
-    return { stream, cleanup, outputFormat, ready, isDirect: () => usingDirect };
+    return {
+      stream,
+      cleanup,
+      outputFormat,
+      ready,
+      isDirect: () => usingDirect,
+      getStats: () => ({ mode: usingDirect ? 'direct' : 'pipe', bytes, stallCount, maxGapMs }),
+    };
   } catch (err) {
     cleanup();
     throw err;

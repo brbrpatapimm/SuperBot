@@ -1,4 +1,5 @@
 import http from 'node:http';
+import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { setTimeout as wait } from 'node:timers/promises';
 import { config } from './config.js';
 import { checkAudio, resolveFfmpegPath, streams, searches } from './youtube.js';
@@ -21,7 +22,23 @@ export function monitor(client, music) {
     }, 5000);
     warmup.unref();
   }
-  const checkpoint = setInterval(() => music.checkpoint(), 15000);
+  const loopDelay = monitorEventLoopDelay({ resolution: 20 });
+  loopDelay.enable();
+  let lastLoopP95Ms = 0;
+  let lastLagLogAt = 0;
+  const checkpoint = setInterval(() => {
+    music.checkpoint();
+    const p95Ms = Math.round(loopDelay.percentile(95) / 1e6);
+    const maxMs = Math.round(loopDelay.max / 1e6);
+    loopDelay.reset();
+    lastLoopP95Ms = Number.isFinite(p95Ms) ? p95Ms : 0;
+    const now = Date.now();
+    if ((lastLoopP95Ms >= 100 || maxMs >= 200) && now - lastLagLogAt >= 30_000) {
+      lastLagLogAt = now;
+      const rssMb = Math.round(process.memoryUsage().rss / (1024 * 1024));
+      console.warn(`[perf] eventLoop p95=${lastLoopP95Ms}ms max=${maxMs}ms rss=${rssMb}MB queues=${music.queues.size} streams=${streams.used} searches=${searches.used}`);
+    }
+  }, 15000);
   const server = http.createServer((req, res) => {
     const pathname = new URL(req.url ?? '/', 'http://localhost').pathname;
     const live = pathname === '/health/live';
@@ -35,7 +52,7 @@ export function monitor(client, music) {
       status: ready ? 'ok' : 'unavailable', audio, discord: client.isReady(),
       storage: !music.failed.size, queues: music.queues.size, streams: streams.used,
       searches: searches.used, rss: process.memoryUsage().rss, cpu: process.cpuUsage(),
-      uptimeSec: Math.round(process.uptime())
+      eventLoopP95Ms: lastLoopP95Ms, uptimeSec: Math.round(process.uptime())
     }));
   });
   server.on('error', err => {
@@ -51,6 +68,7 @@ export function monitor(client, music) {
     if (checks) clearInterval(checks);
     if (warmup) clearTimeout(warmup);
     clearInterval(checkpoint);
+    loopDelay.disable();
     if (server.listening) {
       server.close();
       server.closeIdleConnections?.();
