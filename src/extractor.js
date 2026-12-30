@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { noteWork, trackChild } from './cpu.js';
 import { fileURLToPath } from 'node:url';
 
 const script = fileURLToPath(new URL('./extractor.py', import.meta.url));
@@ -32,6 +33,8 @@ export class AudioExtractor {
     const child = this.launch('python3', ['-I', '-B', '-u', script, path], {
       stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true,
     });
+    trackChild(child, 'extractor');
+    noteWork('extractor-start');
     this.child = child;
     this.ready = false;
     const failed = () => {
@@ -72,6 +75,7 @@ export class AudioExtractor {
     signal?.throwIfAborted();
     if (!this.ready || this.pending || Date.now() < this.retryAt || !/^[\w-]{11}$/.test(id)) return null;
     const started = Date.now();
+    noteWork('extractor-lookup');
     const result = await new Promise(resolve => {
       const abort = () => this.stop();
       const timer = setTimeout(() => this.stop(60000), this.timeout);

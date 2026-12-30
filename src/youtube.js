@@ -7,8 +7,16 @@ import { AudioStarts, MetadataCache } from './audio-cache.js';
 import { openPipeline } from './pipeline.js';
 import { getYtDlpCachePath, resetYtDlpCache, resolveYtDlp } from './yt-dlp.js';
 import { extractor, parseAudioEntry } from './extractor.js';
-const execute = promisify(execFile);
+import { trackChild } from './cpu.js';
 import { config } from "./config.js";
+
+const execAsync = promisify(execFile);
+function execute(binary, args, options) {
+  const pending = execAsync(binary, args, options);
+  const probe = args[0] === '-version' || args[0] === '--version';
+  trackChild(pending.child, probe ? 'binary-probe' : args.includes('--print') ? 'yt-dlp-url' : 'yt-dlp-metadata');
+  return pending;
+}
 
 const YOUTUBE_HOSTS = new Set([
   "youtube.com",
@@ -779,6 +787,9 @@ function launchStream(ytDlp, binary, videoUrl, directEntry, pipelineOptions) {
   const callerOnDirectFailure = pipelineOptions.onDirectFailure;
   return openPipeline(ytDlp.path, binary, videoUrl, streams, {
     outputFormat: config.inlineVolume ? 'pcm' : 'ogg-opus',
+    // Limit how far FFmpeg can encode ahead before backpressure reaches it.
+    // 32 KiB still holds about 2s of 96 kbps Opus with Ogg framing.
+    highWaterMark: config.inlineVolume ? 256 * 1024 : 32 * 1024,
     ...pipelineOptions,
     directOpus: directEntry?.opus === true,
     directFetcher: (process.env.DIRECT_TRANSPORT === 'ffmpeg' || typeof globalThis.fetch !== 'function')

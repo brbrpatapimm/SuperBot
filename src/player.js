@@ -10,6 +10,7 @@ import { config } from "./config.js";
 import { createPrewarmPipeline, invalidateDirectAudioUrl, prefetchDirectAudioUrl, resolveYouTube, spawnAudioPipeline, streams } from './youtube.js';
 import { connectVoice, formatVoicePing } from './voice.js';
 import { playbackMetrics } from './playback-metrics.js';
+import { cpuBusy, noteWork } from './cpu.js';
 
 const MAX_CONSECUTIVE_FAILURES = 5;
 const PREFETCH_LEAD_SEC = 65;
@@ -176,8 +177,14 @@ export class GuildQueue {
       : this.tracks[0] ?? (this.loopMode === 'queue' ? this.current : null);
     if (this.prewarm && !this.prewarm.matches(next?.url, 0, this.volume)) this.clearPrewarm();
     if (!next || next.savedPlayback?.paused) return;
+    // Retry on the next timer tick. User requests and queue transitions bypass this guard.
+    if (cpuBusy()) {
+      noteWork('prefetch-deferred');
+      return;
+    }
     const signal = attempt.controller.signal;
     if (!next.url && next.source === 'spotify' && attempt.spotifyLookup !== next) {
+      noteWork('spotify-prefetch');
       attempt.spotifyLookup = next;
       void resolveSpotifyAudio(next, signal).then(() => {
         if (attempt === this.attempt && next.url) this.maybePrefetchNext();
@@ -187,9 +194,11 @@ export class GuildQueue {
     if (left <= PREWARM_LEAD_SEC && left > 0 && streams.used < streams.limit && !this.prewarm) {
       // URL-only prefetch has no pipeline handle. Don't retry it every timer tick.
       if (!config.prewarmAudio && attempt.finalPrefetchUrl === next.url) return;
+      noteWork(config.prewarmAudio ? 'prewarm' : 'url-prefetch');
       attempt.finalPrefetchUrl = next.url;
       this.prewarmTrack(next);
     } else if (left > PREWARM_LEAD_SEC + 22 && attempt.prefetchedUrl !== next.url) {
+      noteWork('url-prefetch');
       attempt.prefetchedUrl = next.url;
       prefetchDirectAudioUrl(next.url, { allowYtDlpFallback: false, signal });
     }
@@ -522,11 +531,13 @@ export class GuildQueue {
       const gap = now - (attempt.lastReadAt ?? now);
       attempt.lastReadAt = now;
       if (gap >= 50) {
+        noteWork('late-frame');
         attempt.lateReads = (attempt.lateReads ?? 0) + 1;
         attempt.maxReadGap = Math.max(attempt.maxReadGap ?? 0, Math.round(gap));
       }
       const packet = read();
       if (!packet && !resource.ended) {
+        noteWork('empty-frame');
         attempt.emptyReads = (attempt.emptyReads ?? 0) + 1;
         this.bufferBoostUntil = Date.now() + 300_000;
       }

@@ -5,16 +5,19 @@ import { config } from './config.js';
 import { playbackMetrics } from './playback-metrics.js';
 import { checkAudio, warmExtractor, streams, searches } from './youtube.js';
 import { extractor } from './extractor.js';
+import { cpuBusy, noteWork, startCpuMonitor } from './cpu.js';
 
 export function monitor(client, music) {
   let audio = false;
   let lastAudio;
   const prepare = () => {
-    if (audio && !music.closing) void warmExtractor(music).catch(() => {});
+    if (audio && !music.closing && !cpuBusy()) void warmExtractor(music).catch(() => {});
   };
   const retryWarmup = setInterval(prepare, 60000);
   retryWarmup.unref();
   const probe = async () => {
+    if (music.closing) return;
+    noteWork('audio-probe');
     audio = await checkAudio();
     if (audio !== lastAudio) console.log('[health] audio=' + audio);
     lastAudio = audio;
@@ -37,9 +40,22 @@ export function monitor(client, music) {
   }
   const loopDelay = monitorEventLoopDelay({ resolution: 20 });
   loopDelay.enable();
+  const stopCpu = startCpuMonitor(() => {
+    let playing = 0, prewarming = 0, starting = 0;
+    for (const queue of music.queues.values()) {
+      if (queue.player?.state?.status === 'playing') playing++;
+      else if (queue.attempt && !queue.paused) starting++;
+      if (queue.prewarm) prewarming++;
+    }
+    return {
+      playing, starting, prewarming, streams: streams.used, searches: searches.used,
+      lookup: Boolean(extractor.pending), loopMaxMsSinceCheckpoint: Math.round(loopDelay.max / 1e6),
+    };
+  }, config.cpuHighPercent);
   let lastLoopP95Ms = 0;
   let lastLagLogAt = 0;
   const checkpoint = setInterval(() => {
+    noteWork('checkpoint');
     music.checkpoint();
     const playback = playbackMetrics.report();
     if (playback) console.log('[perf] playback ' + JSON.stringify(playback));
@@ -85,6 +101,7 @@ export function monitor(client, music) {
     if (checks) clearInterval(checks);
     if (warmup) clearTimeout(warmup);
     clearInterval(checkpoint);
+    stopCpu();
     loopDelay.disable();
     if (server.listening) {
       server.close();

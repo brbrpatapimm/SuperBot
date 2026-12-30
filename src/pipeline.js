@@ -1,4 +1,5 @@
 import { spawn } from 'node:child_process';
+import { trackChild } from './cpu.js';
 import { Readable, Transform } from 'node:stream';
 
 const RETRYABLE_YTDLP_ERROR = /HTTP Error 403|No video formats found|Requested format is not available/i;
@@ -261,6 +262,7 @@ export function openPipeline(source, decoder, url, slots, {
     const clientSpec = resolveClientSpec(clients[clientIndex], sourceArgs);
     const proc = launch(source, buildSourceArgs(url, clientSpec.args, clientSpec.name), { windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'] });
     let stderrTail = '';
+    trackChild(proc, 'yt-dlp-pipe');
     input = proc;
     children.add(proc);
     stages.ytdlpSpawn = now();
@@ -318,12 +320,15 @@ export function openPipeline(source, decoder, url, slots, {
   function spawnOutput(seek, inputTarget = 'pipe:0', { copyOpus = false, directAttempt = false } = {}) {
     const isDirect = inputTarget !== 'pipe:0';
     const isDirectAttempt = isDirect || directAttempt;
+    const args = buildDecoderArgs(seek, outputFormat, volume, inputTarget, directUserAgent, directOpus, copyOpus);
     const proc = launch(
       decoder,
-      buildDecoderArgs(seek, outputFormat, volume, inputTarget, directUserAgent, directOpus, copyOpus),
+      args,
       { windowsHide: true, stdio: [isDirect ? 'ignore' : 'pipe', 'pipe', 'pipe'] }
     );
     let stderrTail = '';
+    const mode = outputFormat === 'ogg-opus' ? (args.includes('copy') ? 'copy' : 'encode') : 'pcm';
+    trackChild(proc, `ffmpeg-${mode}`);
     stages.ffmpegSpawn = now();
     let stderrLineBuf = '';
     children.add(proc);

@@ -56,6 +56,16 @@ All variables are listed in `.env.example`:
 - `MAX_SEARCHES` (default `3`) limits concurrent yt-dlp searches.
 - `MAX_STREAMS` (default `4`) limits simultaneous audio pipelines.
 - `MAX_AUDIO_STARTS` (default `2`) limits pipelines starting up until their initial buffer is ready. The effective limit never exceeds `MAX_STREAMS`.
+- `CPU_HIGH_PERCENT` defaults to `25` percent of one logical CPU. Reaching this threshold or observing CPU throttling defers speculative next-track preparation and background warmup for six seconds after the last high sample. Explicit playback and queue transitions continue.
+
+### CPU diagnostics
+
+Filter the console for `[perf] cpu`. Samples run every two seconds. A log appears on a change of at least 10 percentage points, high CPU, recovery below 80% of the threshold, or after 30 seconds of sustained pressure. `previous`, `total`, `delta` and `ms` describe the change and measurement window. `throttled` counts periods when Linux enforced a CPU quota.
+
+`scope=cgroup` measures the quota-limited cgroup v2 container. `scope=tracked` estimates Node plus observed child processes on Linux x64 and arm64. `scope=node` covers only Node. Compare `node` with `byJob` for FFmpeg copy, encoding, PCM, extractor and yt-dlp CPU percentages. Processes that exit between samples may be missing from `byJob`. `activity` records concurrent work and audio symptoms such as `late-frame` and `empty-frame`. These labels alone cannot establish causality.
+
+### Audio and storage settings
+
 - `YTDLP_WORKER` (default `1`) keeps one Python helper ready on Linux when using the managed `data/bin/yt-dlp` zip application. Set to `0` to save RAM. A cold or busy helper is skipped. A lookup has a 2.5 second deadline before CLI fallback. Signed media URLs stay in a bounded in-memory cache for up to 90 seconds. The player prepares one successor up to 18 seconds before a known track end.
 - `INNERTUBE_DIRECT` (default `0`) enables direct InnerTube audio when set to `1`. Leave it off on hosts that return HTTP 403 for those streams. Metadata lookup still uses InnerTube.
 - `INLINE_VOLUME` (default `0`) enables immediate volume changes with `1`. This uses PCM and software encoding, so check CPU usage before enabling it on a shared host. At `0`, changes apply on the next track and compatible direct stereo Opus streams can bypass encoding at 100% volume without seeking.

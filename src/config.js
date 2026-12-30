@@ -24,6 +24,7 @@ export const config = {
   innerTubeDirect: process.env.INNERTUBE_DIRECT === '1',
   inlineVolume: process.env.INLINE_VOLUME === '1',
   prewarmAudio: process.env.PREWARM_AUDIO === '1',
+  cpuHighPercent: parsePositiveInt(process.env.CPU_HIGH_PERCENT, 25, 1, 6400),
   nowPlayingBannerUrl: (process.env.NOWPLAYING_BANNER_URL ?? "").trim(),
 };
 
