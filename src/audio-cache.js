@@ -10,6 +10,12 @@ export class MetadataCache {
     this.now = now;
   }
 
+  remember(key, value) {
+    if (this.#values.has(key)) this.#values.delete(key);
+    if (this.#values.size >= this.max) this.#values.delete(this.#values.keys().next().value);
+    this.#values.set(key, { value, until: this.now() + this.ttl });
+  }
+
   async get(key, load, signal) {
     signal?.throwIfAborted();
     const hit = this.#values.get(key);
@@ -29,8 +35,7 @@ export class MetadataCache {
         return load(controller.signal);
       }).then(value => {
         if (value && !controller.signal.aborted) {
-          if (this.#values.size >= this.max) this.#values.delete(this.#values.keys().next().value);
-          this.#values.set(key, { value, until: this.now() + this.ttl });
+          this.remember(key, value);
         }
         return value;
       }).finally(() => {

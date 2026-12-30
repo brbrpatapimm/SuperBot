@@ -23,6 +23,14 @@ const YOUTUBE_FETCH_HEADERS = {
 };
 
 const DIRECT_URL_TTL_MS = 90_000;
+
+// Reuse signed URLs for replays, but never past the server's expiry margin.
+export function directCacheExpiry(url, now = Date.now()) {
+  const expiry = Number(new URL(url).searchParams.get('expire')) * 1000;
+  return Number.isFinite(expiry) && expiry > 0
+    ? Math.min(now + 600_000, expiry - 15_000)
+    : now + DIRECT_URL_TTL_MS;
+}
 const DIRECT_URL_CACHE_MAX = 32;
 const DIRECT_403_COOLDOWN_MS = 10 * 60_000;
 const DIRECT_CRASH_COOLDOWN_MS = 3 * 60_000;
@@ -343,20 +351,45 @@ async function fetchYouTubeInnerTubeMeta(videoId, signal) {
   };
 }
 
-async function fetchYouTubeOEmbed(videoId, requestedBy, signal) {
+async function fetchYouTubeOEmbed(videoId, signal) {
   const watchUrl = `https://www.youtube.com/watch?v=${encodeURIComponent(videoId)}`;
   const endpoint = `https://www.youtube.com/oembed?url=${encodeURIComponent(watchUrl)}&format=json`;
   const res = await fetch(endpoint, { headers: YOUTUBE_FETCH_HEADERS, signal: fetchSignal(signal, 4000) });
   if (!res.ok) return null;
   const data = await res.json();
-  return normalizeYouTubeEntry({
+  if (!data?.title) return null;
+  return {
     id: videoId,
-    title: data?.title,
+    title: data.title,
     uploader: data?.author_name,
     duration: 0,
     url: watchUrl,
     thumbnail: data?.thumbnail_url ?? null,
-  }, requestedBy);
+  };
+}
+
+// Only race a second, lightweight metadata request if the primary is slow.
+// Both branches return raw metadata, never a requester or a signed URL in queue state.
+async function lookupVideoMeta(videoId, signal) {
+  const cancel = new AbortController();
+  const bounded = signal ? AbortSignal.any([signal, cancel.signal]) : cancel.signal;
+  const primary = fetchYouTubeInnerTubeMeta(videoId, bounded).catch(() => null);
+  let timer;
+  try {
+    const slow = Symbol('slow');
+    const first = await Promise.race([primary, new Promise(resolve => {
+      timer = setTimeout(resolve, 900, slow);
+    })]);
+    bounded.throwIfAborted();
+    if (first && first !== slow) return first;
+    const backup = fetchYouTubeOEmbed(videoId, bounded).catch(() => null);
+    if (!first) return await backup;
+    const result = await Promise.race([primary, backup]);
+    return result || (await primary) || (await backup);
+  } finally {
+    clearTimeout(timer);
+    cancel.abort();
+  }
 }
 
 async function fetchYouTubeSearch(query, requestedBy, signal) {
@@ -371,10 +404,17 @@ export async function resolveYouTube(input, requestedBy, maxTracks = config.maxQ
   const trimmed = input.trim();
   const id = extractYouTubeVideoId(trimmed);
   const single = id || !isYouTubeUrl(trimmed);
-  const key = id ? `video:${id}` : `input:${trimmed}`;
+  const key = id ? `video:${id}` : looksLikeUrl(trimmed) ? `url:${trimmed}`
+    : `input:${trimmed.replace(/\s+/g, ' ').toLowerCase()}`;
   // Playlist size and contents can change. Never cache or coalesce whole playlists.
   if (!single) return lookupYouTube(trimmed, requestedBy, maxTracks, signal);
-  const result = await metadata.get(key, shared => lookupYouTube(trimmed, null, 1, shared), signal);
+  const result = await metadata.get(key, async shared => {
+    const found = await lookupYouTube(trimmed, null, 1, shared);
+    const track = found.tracks[0];
+    const matchedId = !id && track?.durationSec > 0 && extractYouTubeVideoId(track.url);
+    if (matchedId && !shared.aborted) metadata.remember(`video:${matchedId}`, found);
+    return found;
+  }, signal);
   signal?.throwIfAborted();
   return { label: result.label, tracks: result.tracks.map(track => ({ ...track, requestedBy })) };
 }
@@ -394,12 +434,11 @@ async function lookupYouTube(trimmed, requestedBy, maxTracks, signal) {
 
   if (videoId) {
     // The player response already contains title, duration and optional stream info.
-    const meta = await fetchYouTubeInnerTubeMeta(videoId, signal).catch(() => null);
+    const meta = await lookupVideoMeta(videoId, signal);
     signal?.throwIfAborted();
     if (config.innerTubeDirect && meta?.directUrl) cacheDirectAudioUrl(meta.url, meta.directUrl);
     try {
-      const normalized = (meta && normalizeYouTubeEntry(meta, requestedBy))
-        || await fetchYouTubeOEmbed(videoId, requestedBy, signal);
+      const normalized = meta && normalizeYouTubeEntry(meta, requestedBy);
       if (normalized) {
         return { label: normalized.title, tracks: [normalized] };
       }
@@ -540,7 +579,7 @@ function cacheDirectAudioUrl(videoUrl, directUrl, source = 'innertube') {
   pruneDirectUrlCache();
   directUrlCache.set(key, {
     promise: Promise.resolve(entry),
-    expiresAt: Date.now() + DIRECT_URL_TTL_MS,
+    expiresAt: directCacheExpiry(entry.url),
   });
 }
 
@@ -641,8 +680,7 @@ function getOrStartDirectAudioUrl(videoUrl, { allowYtDlpFallback = false, signal
       if (cached?.promise === promise) {
         if (!entry) directUrlCache.delete(key);
         else {
-          const expiry = Number(new URL(entry.url).searchParams.get('expire')) * 1000;
-          cached.expiresAt = Math.min(Date.now() + DIRECT_URL_TTL_MS, expiry > 0 ? expiry - 15000 : Infinity);
+          cached.expiresAt = directCacheExpiry(entry.url);
         }
       }
       return entry;
@@ -754,8 +792,7 @@ function launchStream(ytDlp, binary, videoUrl, directEntry, pipelineOptions) {
       noteDirectAudioFailure(info?.source, info?.line);
       callerOnDirectFailure?.(info);
     },
-    prebufferBytes: config.inlineVolume ? 24 * 1024 : 4 * 1024,
-    prebufferMs: 150,
+    ...startupBuffer(config.inlineVolume, pipelineOptions.extraBuffer),
     sourceArgs: ytDlp.args,
     playerClients,
     onClientReady(client) {
@@ -765,7 +802,13 @@ function launchStream(ytDlp, binary, videoUrl, directEntry, pipelineOptions) {
   });
 }
 
+export function startupBuffer(pcm, extraBuffer = false) {
+  const base = pcm ? 24 * 1024 : 4 * 1024;
+  return { prebufferBytes: extraBuffer ? base * 2 : base, prebufferMs: extraBuffer ? 300 : 150 };
+}
+
 export function createPrewarmPipeline(videoUrl, {
+  extraBuffer = false,
   offset = 0,
   volume = 100,
   onLog = message => console.warn(message),
@@ -796,6 +839,7 @@ export function createPrewarmPipeline(videoUrl, {
   };
   const promise = Promise.resolve().then(() => cancelled ? null : launcher(videoUrl, {
     signal: controller.signal,
+    extraBuffer,
     startedAt,
     offset,
     volume,

@@ -31,7 +31,8 @@ Before running the last two commands, add `DISCORD_TOKEN` and `DISCORD_CLIENT_ID
 - `/play <query>`: search YouTube by title, play a YouTube video or playlist URL, or load a Spotify track, album, or playlist link (`open.spotify.com`, `spotify.link`, `spoti.fi`, or `spotify:` URI).
 - `/pause` and `/resume`: pause or resume the current track.
 - `/skip`: advance past the current track.
-- `/stop`: stop playback, clear the queue, and leave the voice channel, including when idle.
+- `/afk` joins your voice channel without starting music. It stays connected even after `/stop` or when everyone leaves. Repeat `/afk` to keep it on. Use `/afk enabled:false` to turn it off and disconnect if idle. Turning it off during playback keeps the queue intact.
+- `/stop` stops playback and clears the queue. It also disconnects unless AFK is on.
 - `/queue [page]`: show the current track and up to 10 upcoming tracks per page, plus current volume and loop mode.
 - `/nowplaying`: show details for the current track.
 - `/volume <level>`: set playback volume from `1` to `150` using logarithmic scaling.
@@ -67,13 +68,13 @@ The `[perf] playback` summary covers the last 200 attempts per category since st
 
 ## Session recovery
 
-After joining, SuperBot stays connected when the last listener leaves, the queue ends, or the final track is skipped. Playback continues in an empty room. Five consecutive failures clear the queue and leave voice connected. The next `/play` in that room reuses the connection. Use `/stop` to leave before switching rooms. Discord can still remove the bot, and a shutdown or restart ends idle connections. The old `IDLE_DISCONNECT_MS` setting is ignored.
+After joining, SuperBot stays connected when the last listener leaves, the queue ends, or the final track is skipped. Playback continues in an empty room. Five consecutive failures clear the queue and leave voice connected. The next `/play` in that room reuses the connection. To switch rooms, turn off AFK with `/afk enabled:false` and use `/stop` if music is still queued. Discord can still remove the bot, and a shutdown or restart ends idle connections. The old `IDLE_DISCONNECT_MS` setting is ignored.
 
-Run one instance per database. Queue changes are saved per server and progress is checkpointed every 15 seconds. After a restart the bot only rejoins a channel with a human listener and voice permissions. Paused sessions stay paused. Use `/resume` in the original channel to recover a waiting session, or `/stop` to delete it. Seeking through a pipe may take time for long tracks. Live streams return to the live edge.
+Run one instance per database. Queue changes are saved per server and progress is checkpointed every 15 seconds. After a restart the bot only rejoins a channel with a human listener and voice permissions. AFK ends on bot restart or removal from voice. Music saved during AFK requires a manual `/resume` after restart. Paused sessions stay paused. Use `/resume` in the original channel to recover a waiting session, or `/stop` to delete it. Seeking through a pipe may take time for long tracks. Live streams return to the live edge.
 
 Members with **Manage Server** can run `/stop` on a disconnected saved session even from another channel. Use the SQLite backup API or stop the bot before copying its data directory. For PostgreSQL use `pg_dump` and test restores in a separate database.
 
-When `PORT` is enabled, `/health/live` reports process availability. `/health/ready` also checks Discord readiness, the latest FFmpeg and yt-dlp probes, and storage errors. Run `npm run register` once after upgrading to add the optional queue page argument.
+When `PORT` is enabled, `/health/live` reports process availability. `/health/ready` also checks Discord readiness, the latest FFmpeg and yt-dlp probes, and storage errors. Run `npm run register` after deploying the new code to register `/afk` and update the command descriptions.
 
 ## Deploy with Docker
 

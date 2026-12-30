@@ -455,7 +455,8 @@ export function buildHelpPayload(category = "overview") {
           "`/pause` — Jeda lagu yang sedang diputar.",
           "`/resume` — Lanjutkan lagu yang dijeda atau pulihkan sesi tersimpan.",
           "`/skip` — Lewati lagu aktif ke antrean berikutnya.",
-          "`/stop` — Hentikan pemutaran, kosongkan antrean, dan keluar dari voice channel.",
+          "`/afk` — Masuk dan tetap di voice sampai bot restart. Gunakan `/afk enabled:false` untuk menonaktifkan dan keluar jika tidak ada lagu.",
+          "`/stop` — Hentikan pemutaran dan kosongkan antrean. Bot keluar kecuali jika AFK aktif.",
         ].join("\n\n")
       );
   } else if (selected === "queue") {
@@ -496,7 +497,8 @@ export function buildHelpPayload(category = "overview") {
             "`/play <query>` — Putar musik / tambah antrean",
             "`/pause` · `/resume` — Jeda / lanjutkan",
             "`/skip` — Lewati lagu aktif",
-            "`/stop` — Hentikan & keluar voice",
+            "`/afk` — Tetap di voice sampai bot restart",
+            "`/stop` — Hentikan musik dan keluar jika AFK mati",
           ].join("\n"),
         },
         {

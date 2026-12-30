@@ -1,4 +1,5 @@
 import { monitor } from './health.js';
+import { handleAfk } from './afk.js';
 import { MusicManager } from './manager.js';
 import { openStore } from './storage.js';
 import { queuePage } from './queue-page.js';
@@ -151,6 +152,7 @@ async function handlePlay(interaction, queryOverride) {
           !saved?.paused && !q?.tracks.length && !saved?.tracks.length;
       };
       const warm = url => createPrewarmPipeline(url, {
+        extraBuffer: Date.now() < (music.get(id)?.bufferBoostUntil ?? 0),
         offset: 0,
         volume: music.get(id)?.volume ?? music.saved.get(id)?.volume ?? config.defaultVolume,
         onLog: message => console.warn('[' + id + '] ' + message),
@@ -300,6 +302,10 @@ client.on(Events.InteractionCreate, async (interaction) => {
     }
 
     switch (interaction.commandName) {
+      case "afk":
+        await handleAfk(interaction, music);
+        return;
+
       case "play":
         await handlePlay(interaction);
         return;
@@ -361,7 +367,9 @@ client.on(Events.InteractionCreate, async (interaction) => {
         const stopped = music.stop(id);
         const results = await Promise.allSettled([stopped, interaction.deferReply()]);
         for (const result of results) if (result.status === 'rejected') throw result.reason;
-        await interaction.editReply('Stopped playback and cleared the queue.');
+        await interaction.editReply(queue?.afk
+          ? 'Stopped playback and cleared the queue. AFK is on. Use /afk enabled:false to leave voice.'
+          : 'Stopped playback and cleared the queue.');
         return;
       }
 

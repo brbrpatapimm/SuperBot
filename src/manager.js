@@ -60,6 +60,8 @@ export class MusicManager {
       version: 1, voice: q.voiceChannelId, text: q.textChannel?.id,
       current: q.current && { ...q.current }, tracks: q.tracks.map(track => ({ ...track })),
       volume: q.volume, loopMode: q.loopMode, paused: q.paused,
+      // Keep the music available for /resume, but never auto-join for an AFK session.
+      ...(q.afk ? { manualResume: true } : {}),
       offset: q.position, updatedAt: Date.now()
     });
   }
@@ -76,7 +78,7 @@ export class MusicManager {
     return this.jobs.reserve(id, channel);
   }
 
-  async attach(job, channel, text, valid) {
+  async attach(job, channel, text, valid, { afk = false } = {}) {
     const id = channel.guild.id;
     const startedAt = Date.now();
     await job.wait();
@@ -91,7 +93,7 @@ export class MusicManager {
     }
     try {
       const pendingState = fresh && this.saved.get(id);
-      if (pendingState?.current?.url && !pendingState.paused) {
+      if (!afk && pendingState?.current?.url && !pendingState.paused) {
         const pendingOffset = pendingState.current.durationSec
           ? Math.max(0, Math.min(pendingState.offset || 0, pendingState.current.durationSec - 1))
           : 0;
@@ -102,7 +104,7 @@ export class MusicManager {
       if (q.destroyed || this.get(id) !== q || q.voiceChannelId !== channel.id || !valid() || !mayJoin(channel)) {
         throw Error('The session or voice channel changed.');
       }
-      if (text) q.textChannel = text;
+      if (text && (!afk || fresh)) q.textChannel = text;
       const state = fresh && this.saved.get(id);
       if (state) {
         q.current = state.current ? { ...state.current } : null;
@@ -111,7 +113,15 @@ export class MusicManager {
         q.loopMode = state.loopMode;
         q.paused = Boolean(state.paused && q.current);
         q.offset = q.current?.durationSec ? Math.max(0, Math.min(state.offset || 0, q.current.durationSec - 1)) : 0;
-        q.playNext('recovery', startedAt);
+        if (afk) {
+          // Joining silently must not start a saved song or spawn an audio process.
+          q.current ??= q.tracks.shift() ?? null;
+          q.paused = Boolean(q.current);
+        } else q.playNext('recovery', startedAt);
+      }
+      if (afk && !q.afk) {
+        q.afk = true;
+        if (q.current || q.tracks.length) q.persist();
       }
       return q;
     } catch (err) {
@@ -123,7 +133,10 @@ export class MusicManager {
   async stop(id) {
     this.jobs.cancel(id);
     const q = this.get(id);
-    if (q) q.destroy();
+    if (q?.afk) {
+      q.stopPlayback();
+      this.clear(id);
+    } else if (q) q.destroy();
     else this.clear(id);
     await this.writes.get(id);
     if (this.failed.has(id)) throw Error('Playback stopped, but the stored session could not be deleted. Retrying.');
@@ -140,7 +153,7 @@ export class MusicManager {
         try {
           const channels = client.guilds.cache.get(id)?.channels.cache;
           const voice = channels?.get(state.voice);
-          if (state.paused || !eligible(voice)) continue;
+          if (state.paused || state.manualResume || !eligible(voice)) continue;
           job = this.reserve(id, state.voice);
           await this.attach(job, voice, channels.get(state.text), () => eligible(voice));
         } catch (err) {

@@ -1,9 +1,62 @@
-import { SessionStore } from './sessions.js';
+import { Worker } from 'node:worker_threads';
+
+// Keep SQLite locks and disk flushes off Discord's 20 ms audio scheduler.
+async function openSQLite(file) {
+  const worker = new Worker(new URL('./sqlite-worker.js', import.meta.url), { workerData: file });
+  const ready = Promise.withResolvers();
+  const exited = Promise.withResolvers();
+  const pending = new Map();
+  let seq = 0;
+  let failure;
+  let closing = false;
+  function fail(error) {
+    failure ??= error;
+    ready.reject(failure);
+    for (const request of pending.values()) request.reject(failure);
+    pending.clear();
+  }
+  worker.on('message', ({ initial, seq, error }) => {
+    if (initial) return ready.resolve(initial);
+    const request = pending.get(seq);
+    if (!request) return;
+    pending.delete(seq);
+    if (error) request.reject(Object.assign(new Error(error.message), { code: error.code }));
+    else request.resolve();
+  });
+  worker.once('error', fail);
+  worker.once('exit', code => {
+    if (!closing || code || pending.size) fail(new Error(`SQLite worker stopped (${code})`));
+    exited.resolve();
+  });
+  const rows = new Map(await ready.promise);
+  return {
+    all: () => [...rows],
+    async save(id, state) {
+      if (failure) throw failure;
+      if (closing) throw new Error('SQLite store closed');
+      const key = ++seq;
+      const request = Promise.withResolvers();
+      pending.set(key, request);
+      try {
+        worker.postMessage({ seq: key, id, state });
+        await request.promise;
+        if (state) rows.set(id, state);
+        else rows.delete(id);
+      } finally { pending.delete(key); }
+    },
+    async close() {
+      if (!closing && !failure) worker.postMessage({ close: true });
+      closing = true;
+      await exited.promise;
+      if (failure) throw failure;
+    }
+  };
+}
 
 export async function openStore(file, url = process.env.DATABASE_URL?.trim()) {
   if (!url) {
     console.log(`[storage] using SQLite (${file})`);
-    return new SessionStore(file);
+    return openSQLite(file);
   }
   const { default: postgres } = await import('postgres');
   const sql = postgres(url, { max: 3, connect_timeout: 5, idle_timeout: 30,

@@ -45,6 +45,7 @@ export class GuildQueue {
     this.guildId = guildId;
     this.textChannel = textChannel;
     this.voiceChannelId = null;
+    this.afk = false;
     this.connection = null;
     this.player = createAudioPlayer({
       behaviors: {
@@ -103,6 +104,7 @@ export class GuildQueue {
       if (state.resource !== this.activeResource) return;
       const attempt = this.attempt;
       if (!attempt) return;
+      attempt.lastReadAt = null;
       if (!attempt.startRecorded && attempt.kind) {
         attempt.startRecorded = true;
         playbackMetrics.record(attempt.kind, Date.now() - attempt.startedAt);
@@ -181,6 +183,9 @@ export class GuildQueue {
     }
     if (!next.url) return;
     if (left <= PREWARM_LEAD_SEC && left > 0 && streams.used < streams.limit && !this.prewarm) {
+      // URL-only prefetch has no pipeline handle. Don't retry it every timer tick.
+      if (!config.prewarmAudio && attempt.finalPrefetchUrl === next.url) return;
+      attempt.finalPrefetchUrl = next.url;
       this.prewarmTrack(next);
     } else if (left > PREWARM_LEAD_SEC + 22 && attempt.prefetchedUrl !== next.url) {
       attempt.prefetchedUrl = next.url;
@@ -312,7 +317,8 @@ export class GuildQueue {
       const autoPause = activeAttempt.autoPausedCount ?? 0;
       const stallPart = stats ? ` stalls=${stats.stallCount} maxGap=${stats.maxGapMs}ms kb=${Math.round(stats.bytes / 1024)}` : '';
       const ping = formatVoicePing(this.connection);
-      console.log(`[play] ${this.guildId} summary reason=${finalReason} mode=${mode} played=${Math.round(played / 1000)}s buf=${bufCount} bufMs=${bufMs} autoPause=${autoPause}${stallPart}${ping ? ` ${ping}` : ''}`);
+      const frames = ` emptyReads=${activeAttempt.emptyReads ?? 0} lateReads=${activeAttempt.lateReads ?? 0} maxReadGap=${activeAttempt.maxReadGap ?? 0}ms`;
+      console.log(`[play] ${this.guildId} summary reason=${finalReason} mode=${mode} played=${Math.round(played / 1000)}s buf=${bufCount} bufMs=${bufMs} autoPause=${autoPause}${stallPart}${frames}${ping ? ` ${ping}` : ''}`);
     }
     this.lastTrack = track;
     this.retirePanel('ended');
@@ -418,6 +424,7 @@ export class GuildQueue {
       offset: this.offset,
       volume: this.volume,
       skipDirect: Boolean(attempt.skipDirect),
+      extraBuffer: Date.now() < (this.bufferBoostUntil ?? 0),
       paused: () => this.paused || this.player.state.status === AudioPlayerStatus.AutoPaused,
       onLog: message => console.warn(`[${this.guildId}] ${message}`),
       startedAt: attempt.startedAt,
@@ -464,6 +471,23 @@ export class GuildQueue {
       inlineVolume: !isOggOpus,
     });
     if (!isOggOpus) resource.volume?.setVolumeLogarithmic(this.volume / 100);
+    // Measure reads by the voice player, not FFmpeg's bursty stdout writes.
+    const read = resource.read.bind(resource);
+    resource.read = () => {
+      const now = performance.now();
+      const gap = now - (attempt.lastReadAt ?? now);
+      attempt.lastReadAt = now;
+      if (gap >= 50) {
+        attempt.lateReads = (attempt.lateReads ?? 0) + 1;
+        attempt.maxReadGap = Math.max(attempt.maxReadGap ?? 0, Math.round(gap));
+      }
+      const packet = read();
+      if (!packet && !resource.ended) {
+        attempt.emptyReads = (attempt.emptyReads ?? 0) + 1;
+        this.bufferBoostUntil = Date.now() + 300_000;
+      }
+      return packet;
+    };
     this.activeResource = resource;
 
     this.player.play(resource);
@@ -582,6 +606,7 @@ export class GuildQueue {
     if (this.prewarm?.matches(track.url, offset, volume)) return this.prewarm;
     this.clearPrewarm();
     const prewarm = createPrewarmPipeline(track.url, {
+      extraBuffer: Date.now() < (this.bufferBoostUntil ?? 0),
       offset,
       volume,
       onLog: message => console.warn(`[${this.guildId}] ${message}`),
@@ -597,17 +622,28 @@ export class GuildQueue {
     }
   }
 
+  stopPlayback() {
+    this.clearPrewarm();
+    this.retirePanel('stopped');
+    this.cleanupActiveStream();
+    this.tracks = [];
+    this.current = null;
+    this.lastTrack = null;
+    this.offset = 0;
+    this.paused = false;
+    this.loopMode = 'off';
+    this.consecutiveFailures = 0;
+    this.advancedExpanded = false;
+  }
+
   destroy(preserve = false, { cancelJobs = true } = {}) {
     if (this.destroyed) return;
     if (preserve && (this.current || this.tracks.length)) this.persist();
     else if (!preserve) this.manager.clear(this.guildId);
     if (cancelJobs) this.manager.jobs.cancel(this.guildId);
     this.destroyed = true;
-    this.clearPrewarm();
-    this.retirePanel('stopped');
-    this.cleanupActiveStream();
-    this.tracks = [];
-    this.current = null;
+    this.afk = false;
+    this.stopPlayback();
     if (this.connection && this.connection.state.status !== 'destroyed') {
       try {
         this.connection.destroy();

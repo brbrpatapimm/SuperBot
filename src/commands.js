@@ -21,7 +21,13 @@ export const commandDefinitions = [
     .setDescription("Skip the current track"),
   new SlashCommandBuilder()
     .setName("stop")
-    .setDescription("Stop playback, clear the queue, and leave the voice channel"),
+    .setDescription("Stop playback and clear the queue. Leave voice unless AFK is on"),
+  new SlashCommandBuilder()
+    .setName("afk")
+    .setDescription("Join your voice channel and stay until the bot restarts, even after /stop")
+    .addBooleanOption(opt => opt.setName("enabled")
+      .setDescription("Defaults to on. Select false to turn off AFK and leave if idle")
+      .setRequired(false)),
   new SlashCommandBuilder()
     .setName("queue")
     .setDescription("Show the queue, or add a song by title, YouTube URL, or Spotify URL")

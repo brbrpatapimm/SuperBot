@@ -15,9 +15,13 @@ import { MusicManager } from "../src/manager.js";
 import { GuildQueue } from "../src/player.js";
 import { SessionStore } from "../src/sessions.js";
 
-test("commands include /help and /queue accepts optional song query (11 total)", () => {
+test("commands include /help, /afk and optional /queue song (12 total)", () => {
   const names = commandDefinitions.map((c) => c.name);
-  assert.equal(names.length, 11);
+  assert.equal(names.length, 12);
+  const afk = commandDefinitions.find(c => c.name === 'afk');
+  assert.equal(afk.options[0].name, 'enabled');
+  assert.equal(afk.options[0].type, 5);
+  assert.equal(afk.options[0].required, false);
   assert.ok(names.includes("help"));
   const queueCmd = commandDefinitions.find((c) => c.name === "queue");
   assert.equal(queueCmd.options[0].name, "song");
