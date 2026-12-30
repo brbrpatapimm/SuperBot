@@ -56,17 +56,20 @@ All variables are listed in `.env.example`:
 - `MAX_SEARCHES` (default `3`) limits concurrent yt-dlp searches.
 - `MAX_STREAMS` (default `4`) limits simultaneous audio pipelines.
 - `MAX_AUDIO_STARTS` (default `2`) limits pipelines starting up until their initial buffer is ready. The effective limit never exceeds `MAX_STREAMS`.
-- `CPU_HIGH_PERCENT` defaults to `25` percent of one logical CPU. Reaching this threshold or observing CPU throttling defers speculative next-track preparation and background warmup for six seconds after the last high sample. Explicit playback and queue transitions continue.
+- `CPU_HIGH_PERCENT` defaults to `25` percent of one logical CPU. `CPU_AVERAGE_PERCENT` defaults to `10` over a rolling minute, starting after 30 seconds of samples. Either threshold or CPU throttling defers speculative next-track preparation for six seconds after the last high sample. Explicit playback and queue transitions continue. These settings are local scheduling thresholds and do not enforce a CPU cap.
 
 ### CPU diagnostics
 
 Filter the console for `[perf] cpu`. Samples run every two seconds. A log appears on a change of at least 10 percentage points, high CPU, recovery below 80% of the threshold, or after 30 seconds of sustained pressure. `previous`, `total`, `delta` and `ms` describe the change and measurement window. `throttled` counts periods when Linux enforced a CPU quota.
 
+`trend` reports the elapsed-time weighted CPU average (`avg`), sample peak (`peak`), milliseconds at or above the high threshold (`highMs`), and averages for Node and observed jobs (`avgNode`, `avgByJob`). `windowMs` covers up to 60 seconds and resets when measurement scope changes. The monitor also logs average threshold crossings and periodic summaries during activity.
+
 `scope=cgroup` measures the quota-limited cgroup v2 container. `scope=tracked` estimates Node plus observed child processes on Linux x64 and arm64. `scope=node` covers only Node. Compare `node` with `byJob` for FFmpeg copy, encoding, PCM, extractor and yt-dlp CPU percentages. Processes that exit between samples may be missing from `byJob`. `activity` records concurrent work and audio symptoms such as `late-frame` and `empty-frame`. These labels alone cannot establish causality.
 
 ### Audio and storage settings
 
-- `YTDLP_WORKER` (default `1`) keeps one Python helper ready on Linux when using the managed `data/bin/yt-dlp` zip application. Set to `0` to save RAM. A cold or busy helper is skipped. A lookup has a 2.5 second deadline before CLI fallback. Signed media URLs stay in a bounded in-memory cache for up to 90 seconds. The player prepares one successor up to 18 seconds before a known track end.
+- `YTDLP_WORKER` (default `1`) starts one reusable Python helper on demand for the managed Linux `data/bin/yt-dlp` zip application. The first request may wait up to 8 seconds for startup and 6 seconds for lookup. Other requests can use the CLI while the helper is busy. Set to `0` to save RAM. Signed URLs stay in memory for up to 10 minutes with an expiry margin, or 90 seconds without an expiry.
+- `PREWARM_AUDIO` defaults to `0` for URL-only preparation. Set to `1` to allow a second audio pipeline near the end of a track.
 - `INNERTUBE_DIRECT` (default `0`) enables direct InnerTube audio when set to `1`. Leave it off on hosts that return HTTP 403 for those streams. Metadata lookup still uses InnerTube.
 - `INLINE_VOLUME` (default `0`) enables immediate volume changes with `1`. This uses PCM and software encoding, so check CPU usage before enabling it on a shared host. At `0`, changes apply on the next track and compatible direct stereo Opus streams can bypass encoding at 100% volume without seeking.
 - `QUEUE_DB` (default `data/superbot.sqlite`) must be writable and persistent.
@@ -84,7 +87,7 @@ Run one instance per database. Queue changes are saved per server and progress i
 
 Members with **Manage Server** can run `/stop` on a disconnected saved session even from another channel. Use the SQLite backup API or stop the bot before copying its data directory. For PostgreSQL use `pg_dump` and test restores in a separate database.
 
-When `PORT` is enabled, `/health/live` reports process availability. `/health/ready` also checks Discord readiness, the latest FFmpeg and yt-dlp probes, and storage errors. Run `npm run register` after deploying the new code to register `/afk` and update the command descriptions.
+With `PORT` disabled, background audio checks are off. With `PORT` enabled, the bot checks audio tools at startup and revisits them every five minutes when idle. Unchanged binaries at absolute paths can reuse a successful check for 30 minutes. `/health/live` reports process availability. `/health/ready` also checks Discord readiness, the latest FFmpeg and yt-dlp probes, and storage errors. Run `npm run register` after deploying the new code to register `/afk` and update the command descriptions.
 
 ## Deploy with Docker
 

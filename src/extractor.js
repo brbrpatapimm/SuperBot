@@ -37,6 +37,8 @@ export class AudioExtractor {
     noteWork('extractor-start');
     this.child = child;
     this.ready = false;
+    const { promise, resolve } = Promise.withResolvers();
+    this.finishStart = resolve;
     const failed = () => {
       if (this.child !== child) return;
       this.stop(60000);
@@ -62,6 +64,8 @@ export class AudioExtractor {
       if (!this.ready && message?.ready === true) {
         clearTimeout(this.startTimer);
         this.ready = true;
+        this.finishStart(true);
+        this.finishStart = null;
         console.log(`[extractor] ready in ${Date.now() - started}ms`);
       } else if (this.pending) {
         const entry = parseAudioEntry(message);
@@ -69,6 +73,27 @@ export class AudioExtractor {
         this.pending(entry);
       } else failed();
     });
+    return promise;
+  }
+
+  // Only the request that launched a cold worker waits for it. Other callers
+  // keep the non-queuing lookup behaviour and can fall back to the CLI.
+  async startForPlayback(path, signal) {
+    signal?.throwIfAborted();
+    if (this.child || Date.now() < this.retryAt) return this.ready === true;
+    const startup = this.start(path);
+    const child = this.child;
+    const cancel = () => {
+      if (this.child === child && !this.ready) this.stop(signal.reason?.name === 'TimeoutError' ? 60000 : 0);
+    };
+    signal?.addEventListener('abort', cancel, { once: true });
+    try {
+      const ready = await startup;
+      signal?.throwIfAborted();
+      return ready && this.child === child;
+    } finally {
+      signal?.removeEventListener('abort', cancel);
+    }
   }
 
   async lookup(id, signal) {
@@ -99,6 +124,8 @@ export class AudioExtractor {
     this.ready = false;
     this.retryAt = Date.now() + delay;
     clearTimeout(this.startTimer);
+    this.finishStart?.(false);
+    this.finishStart = null;
     this.pending?.(null);
     child?.kill('SIGKILL');
   }

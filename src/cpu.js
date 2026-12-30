@@ -105,8 +105,40 @@ export function cpuPolicy(high = 25) {
   };
 }
 
-export function startCpuMonitor(context, high, sampleCpu = snapshot) {
+// Weight each sample by elapsed time, including delayed ticks. Never mix CPU scopes.
+export function cpuTrend(high = 25, target = 10) {
+  const samples = [];
+  let elapsed = 0;
+  return sample => {
+    if (samples.length && samples[0].scope !== sample.scope) {
+      samples.length = 0;
+      elapsed = 0;
+    }
+    samples.push(sample);
+    elapsed += sample.ms;
+    while (samples.length > 1 && elapsed - samples[0].ms >= 60000) elapsed -= samples.shift().ms;
+    const windowMs = Math.min(elapsed, 60000);
+    let sum = 0, peak = 0, highMs = 0, node = 0;
+    const jobs = {};
+    for (const item of samples) {
+      const ms = item.ms - (item === samples[0] ? elapsed - windowMs : 0);
+      sum += item.total * ms;
+      node += item.node * ms;
+      peak = Math.max(peak, item.total);
+      if (item.total >= high) highMs += ms;
+      for (const [label, value] of Object.entries(item.byJob)) jobs[label] = (jobs[label] ?? 0) + value * ms;
+    }
+    const average = value => Math.round(value * 10 / windowMs) / 10;
+    for (const label of Object.keys(jobs)) jobs[label] = average(jobs[label]);
+    return { windowMs, avg: average(sum), peak, highMs, avgNode: average(node), avgByJob: jobs,
+      overTarget: windowMs >= 30000 && sum >= target * windowMs };
+  };
+}
+
+export function startCpuMonitor(context, high, sampleCpu = snapshot, target = 10) {
   const decide = cpuPolicy(high);
+  const trendFor = cpuTrend(high, target);
+  let overTarget = false, lastSummary = 0;
   let stopped = false, prev, timer;
   async function tick(container) {
     if (stopped) return;
@@ -115,12 +147,18 @@ export function startCpuMonitor(context, high, sampleCpu = snapshot) {
     const sample = prev && cpuWindow(prev, next);
     prev = next;
     if (sample) {
-      const { pressure, reason, previous, delta } = decide(sample, next.time);
-      if (pressure) busyUntil = next.time + 6000;
+      const { pressure, reason: change, previous, delta } = decide(sample, next.time);
+      const trend = trendFor(sample);
+      if (pressure || trend.overTarget) busyUntil = next.time + 6000;
+      const crossing = trend.overTarget !== overTarget;
+      overTarget = trend.overTarget;
+      const summary = next.time - lastSummary >= 60000 && (trend.peak >= target || trend.avg >= 2);
+      if (summary || crossing) lastSummary = next.time;
+      const reason = change ?? (crossing ? (overTarget ? 'average-high' : 'average-recovered') : summary ? 'summary' : null);
       if (reason) {
         const activity = [...new Set([...events, ...Array.from(children.values(), job => job.label)])];
         console.log('[perf] cpu ' + JSON.stringify({
-          at: new Date().toISOString(), reason, previous, delta, ...sample, activity, ...context(),
+          at: new Date().toISOString(), reason, previous, delta, ...sample, trend, activity, ...context(),
         }));
       }
       events.clear();

@@ -10,6 +10,7 @@ import {
   isDirectAudioBlocked,
   noteDirectAudioFailure,
   resetDirectAudioBlock,
+  selectDirectAudioEntry,
   selectDirectAudioUrl,
 } from '../src/youtube.js';
 
@@ -137,6 +138,16 @@ test('formatVoicePing formats finite ws and udp latencies cleanly', () => {
   assert.equal(formatVoicePing({ ping: { ws: 55, udp: -1 } }), 'ws=55ms');
   assert.equal(formatVoicePing({ ping: null }), '');
   assert.equal(formatVoicePing(null), '');
+});
+
+test('InnerTube only allows passthrough with explicit stereo 48 kHz Opus metadata', () => {
+  const format = { url: 'https://rr1.googlevideo.com/audio', mimeType: 'audio/webm; codecs="opus"', audioSampleRate: '48000', audioChannels: 2 };
+  const entry = change => selectDirectAudioEntry({ adaptiveFormats: [{ ...format, ...change }] });
+  assert.equal(entry({}).opus, true);
+  assert.equal(entry({}).source, 'innertube');
+  assert.equal(entry({ audioChannels: undefined }).opus, false);
+  assert.equal(entry({ audioSampleRate: 44100 }).opus, false);
+  assert.equal(entry({ mimeType: 'audio/mp4; codecs="mp4a.40.2"' }).opus, false);
 });
 
 test('selectDirectAudioUrl picks highest bitrate https audio format and skips cipher/http', () => {

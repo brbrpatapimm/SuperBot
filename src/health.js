@@ -3,40 +3,29 @@ import { monitorEventLoopDelay } from 'node:perf_hooks';
 import { setTimeout as wait } from 'node:timers/promises';
 import { config } from './config.js';
 import { playbackMetrics } from './playback-metrics.js';
-import { checkAudio, warmExtractor, streams, searches } from './youtube.js';
+import { checkAudio, streams, searches } from './youtube.js';
 import { extractor } from './extractor.js';
 import { cpuBusy, noteWork, startCpuMonitor } from './cpu.js';
 
 export function monitor(client, music) {
   let audio = false;
   let lastAudio;
-  const prepare = () => {
-    if (audio && !music.closing && !cpuBusy()) void warmExtractor(music).catch(() => {});
-  };
-  const retryWarmup = setInterval(prepare, 60000);
-  retryWarmup.unref();
-  const probe = async () => {
-    if (music.closing) return;
-    noteWork('audio-probe');
-    audio = await checkAudio();
-    if (audio !== lastAudio) console.log('[health] audio=' + audio);
-    lastAudio = audio;
-    prepare();
-  };
-  // Skip periodic yt-dlp --version subprocess spawns when no HTTP health endpoint is enabled.
-  let checks = null;
-  let warmup = null;
+  // Playback resolves tools on demand when there is no HTTP readiness endpoint.
+  let checks;
   if (config.port) {
-    void probe();
-    checks = setInterval(probe, 300_000);
-  } else {
-    // Defer pre-warm slightly so Discord login and recovery do not spike CPU together.
-    warmup = setTimeout(() => {
+    const probe = async () => {
       if (music.closing) return;
-      if (!streams.used && !searches.used && !music.jobs?.map.size) void probe();
-      else warmup.refresh();
-    }, 5000);
-    warmup.unref();
+      noteWork('audio-probe');
+      audio = await checkAudio();
+      if (audio !== lastAudio) console.log('[health] audio=' + audio);
+      lastAudio = audio;
+    };
+    void probe();
+    checks = setInterval(() => {
+      if (audio && (cpuBusy() || streams.used || searches.used || extractor.pending || music.jobs?.map.size)) return;
+      void probe();
+    }, 300_000);
+    checks.unref();
   }
   const loopDelay = monitorEventLoopDelay({ resolution: 20 });
   loopDelay.enable();
@@ -51,7 +40,7 @@ export function monitor(client, music) {
       playing, starting, prewarming, streams: streams.used, searches: searches.used,
       lookup: Boolean(extractor.pending), loopMaxMsSinceCheckpoint: Math.round(loopDelay.max / 1e6),
     };
-  }, config.cpuHighPercent);
+  }, config.cpuHighPercent, undefined, config.cpuAveragePercent);
   let lastLoopP95Ms = 0;
   let lastLagLogAt = 0;
   const checkpoint = setInterval(() => {
@@ -96,10 +85,8 @@ export function monitor(client, music) {
     if (music.closing) return;
     process.exitCode = code;
     const limit = setTimeout(() => process.exit(1), 15000);
-    clearInterval(retryWarmup);
     extractor.stop();
     if (checks) clearInterval(checks);
-    if (warmup) clearTimeout(warmup);
     clearInterval(checkpoint);
     stopCpu();
     loopDelay.disable();

@@ -8,16 +8,47 @@ const info = { url: 'https://rr1.googlevideo.com/videoplayback?id=fixture',
   acodec: 'opus', asr: 48000, audio_channels: 2 };
 const id = '12345678901';
 
-function setup(t, timeout = 2500) {
+function setup(t, timeout = 2500, start = true) {
   const child = Object.assign(new EventEmitter(), {
     stdin: new PassThrough(), stdout: new PassThrough(), kills: 0,
     kill() { this.kills++; },
   });
   const worker = new AudioExtractor({ launch: () => child, timeout });
-  worker.start('fixture');
+  if (start) worker.start('fixture');
   t.after(() => worker.stop());
   return { child, worker, send: value => child.stdout.write(JSON.stringify(value) + '\n') };
 }
+
+test('only first playback starts the worker and waits for readiness', async t => {
+  const { worker, send, child } = setup(t, 2500, false);
+  const launch = t.mock.method(worker, 'launch');
+  const first = worker.startForPlayback('fixture');
+  assert.equal(await worker.startForPlayback('fixture'), false);
+  send({ ready: true });
+  assert.equal(await first, true);
+  assert.equal(await worker.startForPlayback('fixture'), true);
+  assert.equal(launch.mock.callCount(), 1);
+  const pending = worker.lookup(id);
+  assert.equal(child.stdin.read().toString(), id + '\n');
+  send(info);
+  assert.equal((await pending).opus, true);
+});
+
+test('cold startup releases on stop, failure and abort with cooldown only for failures', async t => {
+  for (const event of ['stop', 'exit', 'AbortError', 'TimeoutError']) {
+    const { worker, child } = setup(t, 2500, false);
+    const controller = new AbortController();
+    const starting = worker.startForPlayback('fixture', controller.signal);
+    if (event === 'stop') worker.stop();
+    else if (event === 'exit') child.emit('exit', 1);
+    else controller.abort(new DOMException('cancelled', event));
+    if (controller.signal.aborted) await assert.rejects(starting, { name: event });
+    else assert.equal(await starting, false);
+    assert.equal(worker.child, null);
+    assert.equal(child.kills, 1);
+    assert.equal(worker.retryAt > Date.now(), event === 'TimeoutError' || event === 'exit');
+  }
+});
 
 test('worker accepts only unexpired HTTPS media and validates passthrough format', () => {
   assert.equal(parseAudioEntry(info).opus, true);

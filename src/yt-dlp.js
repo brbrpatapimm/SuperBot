@@ -8,8 +8,14 @@ import { pipeline } from 'node:stream/promises';
 import { setTimeout as wait } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { config } from './config.js';
+import { trackChild } from './cpu.js';
 
-const execute = promisify(execFile);
+const execAsync = promisify(execFile);
+function execute(binary, args, options) {
+  const pending = execAsync(binary, args, options);
+  trackChild(pending.child, 'binary-probe');
+  return pending;
+}
 const RELEASES_URL = 'https://github.com/yt-dlp/yt-dlp/releases';
 const MAX_BINARY_BYTES = 80 * 1024 * 1024;
 const METADATA_TIMEOUT_MS = 30_000;
@@ -111,20 +117,19 @@ async function hasPython3() {
 
 async function probeBinary(binary) {
   const opts = { timeout: PROBE_TIMEOUT_MS, windowsHide: true, killSignal: 'SIGKILL' };
-  const [versionResult, helpResult] = await Promise.allSettled([
-    execute(binary, ['--version'], opts),
-    execute(binary, ['--help'], { ...opts, maxBuffer: 2 * 1024 * 1024 }),
-  ]);
-  if (versionResult.status === 'rejected') throw versionResult.reason;
+  // A successful help command verifies execution and discovers supported flags in one process.
   let args = [];
-  if (helpResult.status === 'fulfilled') {
-    const { stdout } = helpResult.value;
+  try {
+    const { stdout } = await execute(binary, ['--help'], { ...opts, maxBuffer: 2 * 1024 * 1024 });
     if (stdout.includes('--js-runtimes')) {
       args = ['--js-runtimes', `node:${process.execPath}`];
     }
     if (stdout.includes('--remote-components')) {
       args.push('--remote-components', 'ejs:github');
     }
+  } catch (err) {
+    if (err.code === 'ENOENT' || err.code === 'EACCES' || err.killed) throw err;
+    await execute(binary, ['--version'], opts);
   }
   return { path: binary, args, probedAt: Date.now() };
 }

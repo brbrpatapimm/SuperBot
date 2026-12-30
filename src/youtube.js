@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
 import { stat } from 'node:fs/promises';
+import { isAbsolute } from 'node:path';
 import { setTimeout as wait } from 'node:timers/promises';
 import { promisify } from 'node:util';
 import { Slots } from './sessions.js';
@@ -187,17 +188,25 @@ export function checkAudio() {
   return audioCheck;
 }
 
+// Require a real execution on boot and every 30 minutes. Between probes, a
+// changed or missing executable must trigger a fresh check immediately.
+const verifiedTools = new Map();
+async function checkExecutable(label, path, flag, probedAt, opts) {
+  const now = Date.now();
+  const previous = verifiedTools.get(label);
+  const info = isAbsolute(path) ? await stat(path) : null;
+  const identity = info && [path, info.dev, info.ino, info.mode, info.size, info.mtimeMs, info.ctimeMs].join('|');
+  if (identity && previous?.identity === identity && now - previous.at < 1800000) return;
+  if (previous || !(probedAt >= now - 15000)) await execute(path, [flag], opts);
+  if (identity) verifiedTools.set(label, { identity, at: now });
+}
+
 async function checkAudioBinaries() {
   const opts = { timeout: 15_000, windowsHide: true, killSignal: 'SIGKILL' };
   try {
     const [binary, ytDlp] = await Promise.all([resolveFfmpegPath(), resolveYtDlp()]);
-    // Reuse a fresh version check from binary discovery. File metadata alone
-    // does not qualify, so a persisted probe still gets checked on boot.
-    const cutoff = Date.now() - 15_000;
-    const checks = [];
-    if (ffmpegProbedAt < cutoff) checks.push(execute(binary, ['-version'], opts));
-    if (!(ytDlp.probedAt >= cutoff)) checks.push(execute(ytDlp.path, ['--version'], opts));
-    await Promise.all(checks);
+    await checkExecutable('ffmpeg', binary, '-version', ffmpegProbedAt, opts);
+    await checkExecutable('yt-dlp', ytDlp.path, '--version', ytDlp.probedAt, opts);
     return true;
   } catch {
     return false;
@@ -308,6 +317,10 @@ const INNERTUBE_ANDROID_CLIENT = {
 };
 
 export function selectDirectAudioUrl(streamingData) {
+  return selectDirectAudioEntry(streamingData)?.url ?? null;
+}
+
+export function selectDirectAudioEntry(streamingData) {
   const adaptive = Array.isArray(streamingData?.adaptiveFormats) ? streamingData.adaptiveFormats : [];
   const candidates = adaptive
     .filter(fmt => typeof fmt?.mimeType === "string" && fmt.mimeType.startsWith("audio/") && typeof fmt.url === "string")
@@ -315,7 +328,10 @@ export function selectDirectAudioUrl(streamingData) {
   for (const fmt of candidates) {
     try {
       const parsed = new URL(fmt.url);
-      if (parsed.protocol === "https:") return parsed.href;
+      if (parsed.protocol !== 'https:') continue;
+      const opus = /(?:^|;)\s*codecs\s*=\s*(?:"opus"|opus)\s*(?:;|$)/i.test(fmt.mimeType) &&
+        Number(fmt.audioSampleRate) === 48000 && Number(fmt.audioChannels) === 2;
+      return { ...makeDirectEntry(parsed.href, 'innertube'), opus };
     } catch {
       // Ignore malformed candidate URLs.
     }
@@ -347,7 +363,7 @@ async function fetchYouTubeInnerTubeMeta(videoId, signal) {
   const thumbs = details.thumbnail?.thumbnails;
   const thumbnail = Array.isArray(thumbs) && thumbs.length > 0 ? thumbs[thumbs.length - 1]?.url ?? null : null;
   const duration = Number(details.lengthSeconds);
-  const directUrl = data?.playabilityStatus?.status === "OK" ? selectDirectAudioUrl(data?.streamingData) : null;
+  const directUrl = data?.playabilityStatus?.status === "OK" ? selectDirectAudioEntry(data?.streamingData) : null;
   return {
     id: videoId,
     title: details.title,
@@ -603,13 +619,13 @@ async function fetchInnerTubeDirectAudioUrl(videoUrl) {
       console.warn('[innertube] direct url unavailable (' + (status || 'unknown') + ') in ' + (Date.now() - startedAt) + 'ms');
       return null;
     }
-    const directUrl = selectDirectAudioUrl(data?.streamingData);
+    const directUrl = selectDirectAudioEntry(data?.streamingData);
     if (!directUrl) {
       console.warn('[innertube] direct url missing in ' + (Date.now() - startedAt) + 'ms');
       return null;
     }
     console.log('[innertube] direct url ok in ' + (Date.now() - startedAt) + 'ms');
-    return makeDirectEntry(directUrl, 'innertube');
+    return directUrl;
   } catch (err) {
     console.warn('[innertube] direct url failed in ' + (Date.now() - startedAt) + 'ms: ' + String(err?.message ?? err).slice(0, 160));
     return null;
@@ -661,7 +677,7 @@ async function fetchDirectAudioUrl(ytDlpPath, videoUrl, signal) {
   }
 }
 
-function getOrStartDirectAudioUrl(videoUrl, { allowYtDlpFallback = false, signal } = {}) {
+function getOrStartDirectAudioUrl(videoUrl, { allowYtDlpFallback = false, signal, workerPath } = {}) {
   const key = canonicalizeVideoUrl(videoUrl);
   const existing = directUrlCache.get(key);
   if (existing && existing.expiresAt > Date.now()) {
@@ -672,6 +688,10 @@ function getOrStartDirectAudioUrl(videoUrl, { allowYtDlpFallback = false, signal
     .then(async entry => {
       if (entry || isDirectAudioBlocked('yt-dlp')) return entry;
       const id = extractYouTubeVideoId(videoUrl);
+      if (id && workerPath && !extractor.child) {
+        const startup = AbortSignal.timeout(8000);
+        await extractor.startForPlayback(workerPath, signal ? AbortSignal.any([signal, startup]) : startup);
+      }
       if (id && extractor.ready) {
         const warm = await extractor.lookup(id, signal);
         if (warm) return warm;
@@ -721,27 +741,24 @@ function awaitWithSignal(promise, signal) {
   });
 }
 
-async function resolveDirectAudioUrl(videoUrl, signal, offset) {
+async function resolveDirectAudioUrl(videoUrl, signal, offset, toolPath) {
+  // Only the managed Linux zip application can be imported by extractor.py.
+  const workerPath = process.platform === 'linux' && process.env.YTDLP_WORKER !== '0' &&
+    toolPath === getYtDlpCachePath('yt-dlp') && !extractor.child && Date.now() >= extractor.retryAt
+    ? toolPath : null;
   // For long seeks a seekable HTTPS input avoids decoding the whole prefix.
   const seek = offset >= 30;
-  const budget = AbortSignal.timeout(seek ? 6000 : extractor.ready ? 6200 : 1000);
+  // Reserve up to 8s for a cold import in addition to the normal lookup budget.
+  const budget = AbortSignal.timeout(workerPath ? 14200 : seek ? 6000 : extractor.ready ? 6200 : 1000);
   const bounded = signal ? AbortSignal.any([signal, budget]) : budget;
   try {
     return await awaitWithSignal(getOrStartDirectAudioUrl(videoUrl, {
-      allowYtDlpFallback: seek, signal: bounded,
+      allowYtDlpFallback: seek, signal: bounded, workerPath,
     }), bounded);
   } catch {
     signal?.throwIfAborted();
     return null;
   }
-}
-
-// Only the managed Linux zip application is importable by the Python helper.
-export async function warmExtractor(music) {
-  if (process.platform !== 'linux' || process.env.YTDLP_WORKER === '0' || extractor.child) return;
-  const tool = await resolveYtDlp({ autoDownload: false });
-  if (tool.path !== getYtDlpCachePath('yt-dlp') || music.closing || streams.used || searches.used || music.jobs?.map.size) return;
-  extractor.start(tool.path);
 }
 
 export function warmupAudioTools() {
@@ -757,11 +774,10 @@ export async function spawnAudioPipeline(videoUrl, options = {}) {
     await wait(50, undefined, { signal: pipelineOptions.signal });
   }
   pipelineOptions.signal?.throwIfAborted();
-  // Resolve a direct HTTPS URL first so Python exits before FFmpeg streams audio;
-  // falls back to yt-dlp pipe with multi-client retry if extraction or direct fetch fails.
+  // Reuse the on-demand worker for direct HTTPS. Keep the multi-client pipe fallback.
   const bothBlocked = isDirectAudioBlocked('innertube') && isDirectAudioBlocked('yt-dlp');
   const directWaitStart = Date.now();
-  const directEntry = (skipDirect || bothBlocked) ? null : await resolveDirectAudioUrl(videoUrl, pipelineOptions.signal, pipelineOptions.offset);
+  const directEntry = (skipDirect || bothBlocked) ? null : await resolveDirectAudioUrl(videoUrl, pipelineOptions.signal, pipelineOptions.offset, ytDlp.path);
   if (!skipDirect && !bothBlocked) console.log(`[play] direct=${Boolean(directEntry)} wait=${Date.now() - directWaitStart}ms`);
   pipelineOptions.signal?.throwIfAborted();
   const release = await starts.acquire(pipelineOptions.signal);
