@@ -46,6 +46,7 @@ export class GuildQueue {
     this.textChannel = textChannel;
     this.voiceChannelId = null;
     this.afk = false;
+    this.restoring = false;
     this.connection = null;
     this.player = createAudioPlayer({
       behaviors: {
@@ -104,6 +105,7 @@ export class GuildQueue {
       if (state.resource !== this.activeResource) return;
       const attempt = this.attempt;
       if (!attempt) return;
+      this.restoring = false;
       attempt.lastReadAt = null;
       if (!attempt.startRecorded && attempt.kind) {
         attempt.startRecorded = true;
@@ -173,7 +175,7 @@ export class GuildQueue {
     const next = this.loopMode === 'track' ? this.current
       : this.tracks[0] ?? (this.loopMode === 'queue' ? this.current : null);
     if (this.prewarm && !this.prewarm.matches(next?.url, 0, this.volume)) this.clearPrewarm();
-    if (!next) return;
+    if (!next || next.savedPlayback?.paused) return;
     const signal = attempt.controller.signal;
     if (!next.url && next.source === 'spotify' && attempt.spotifyLookup !== next) {
       attempt.spotifyLookup = next;
@@ -268,16 +270,42 @@ export class GuildQueue {
     this.player.stop(true);
   }
 
-  enqueue(newTracks) {
+  enqueue(newTracks, { request = true } = {}) {
     const available = Math.max(0, config.maxQueueSize - this.tracks.length);
     if (available === 0) {
       throw new Error(`Queue is full (maximum ${config.maxQueueSize} tracks).`);
     }
     const added = newTracks.slice(0, available);
-    this.tracks.push(...added);
+    // Only a silent restore can yield to /play. An ordinary request that is
+    // buffering, a manual pause and a recovery already playing all keep FIFO.
+    const prioritized = Boolean(request && added.length && this.current && this.restoring &&
+      !this.attempt?.announced && !this.attempt?.startRecorded && !this.activeResource?.playbackDuration);
+    let position = this.tracks.length + 1;
+    if (prioritized) {
+      const previous = this.current;
+      const offset = this.position;
+      const sameTrack = (previous.url && previous.url === added[0].url) ||
+        (previous.displayUrl && previous.displayUrl === added[0].displayUrl);
+      this.clearPrewarm();
+      this.cleanupActiveStream();
+      if (!sameTrack) {
+        this.tracks.unshift({ ...previous, savedPlayback: { offset, paused: this.paused, loopMode: this.loopMode } });
+      }
+      this.current = added[0];
+      this.tracks.unshift(...added.slice(1));
+      this.restoring = false;
+      this.paused = false;
+      this.offset = 0;
+      this.loopMode = 'off';
+    } else {
+      // Later requests must not get stranded behind a parked, paused session.
+      const parked = this.tracks.findIndex(track => track.savedPlayback?.paused);
+      if (parked !== -1) position = parked + 1;
+      this.tracks.splice(position - 1, 0, ...added);
+    }
     this.persist();
 
-    const shouldStart = !this.current && this.player.state.status === AudioPlayerStatus.Idle;
+    const shouldStart = prioritized || (!this.current && this.player.state.status === AudioPlayerStatus.Idle);
     if (shouldStart) this.consecutiveFailures = 0;
     if (!shouldStart) {
       // Do not wait for the next two-second tick when the first successor arrives.
@@ -287,10 +315,11 @@ export class GuildQueue {
       void this.refreshPanel();
     }
     return {
+      ...(prioritized ? { prioritized: true } : {}),
       addedCount: added.length,
       truncated: newTracks.length > added.length,
       started: shouldStart,
-      position: shouldStart ? 0 : this.tracks.length - added.length + 1,
+      position: shouldStart ? 0 : position,
     };
   }
 
@@ -320,6 +349,7 @@ export class GuildQueue {
       const frames = ` emptyReads=${activeAttempt.emptyReads ?? 0} lateReads=${activeAttempt.lateReads ?? 0} maxReadGap=${activeAttempt.maxReadGap ?? 0}ms`;
       console.log(`[play] ${this.guildId} summary reason=${finalReason} mode=${mode} played=${Math.round(played / 1000)}s buf=${bufCount} bufMs=${bufMs} autoPause=${autoPause}${stallPart}${frames}${ping ? ` ${ping}` : ''}`);
     }
+    this.restoring = false;
     this.lastTrack = track;
     this.retirePanel('ended');
     this.cleanupActiveStream();
@@ -386,6 +416,20 @@ export class GuildQueue {
   playNext(kind = 'resume', startedAt = Date.now()) {
     if (this.destroyed || this.attempt || this.paused) return;
     this.current ??= this.tracks.shift() ?? null;
+    const saved = this.current?.savedPlayback;
+    if (saved) {
+      delete this.current.savedPlayback;
+      this.offset = saved.offset;
+      this.loopMode = saved.loopMode;
+      this.restoring = true;
+      if (saved.paused) {
+        this.clearPrewarm();
+        this.paused = true;
+        this.persist();
+        this.safeSend('Saved session paused. Use /resume to continue or /play to start another track.');
+        return;
+      }
+    }
     this.persist();
     if (!this.current) {
       this.clearPrewarm();
@@ -530,6 +574,7 @@ export class GuildQueue {
 
   pause() {
     if (this.paused || !this.player.pause(true)) return false;
+    this.restoring = false;
     this.paused = true;
     this.stopPrefetchTimer();
     this.clearPrewarm();
@@ -542,6 +587,7 @@ export class GuildQueue {
   resume() {
     if (!this.paused || !this.current) return false;
     if (this.attempt && !this.player.unpause()) return false;
+    this.restoring = false;
     this.paused = false;
     if (!this.attempt) this.playNext();
     else {
@@ -623,6 +669,7 @@ export class GuildQueue {
   }
 
   stopPlayback() {
+    this.restoring = false;
     this.clearPrewarm();
     this.retirePanel('stopped');
     this.cleanupActiveStream();

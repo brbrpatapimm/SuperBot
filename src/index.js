@@ -117,6 +117,7 @@ async function handlePlay(interaction, queryOverride) {
     }
     const source = isSpotify ? 'spotify' : 'youtube';
     const resolve = isSpotify ? resolveSpotify : resolveYouTube;
+    const request = interaction.commandName === 'play';
     const willPlayNow = !music.get(id)?.current && !music.saved.get(id)?.current;
     // Start metadata and voice while Discord acknowledges the request.
     // Commit the queue only after the acknowledgement succeeds.
@@ -132,7 +133,7 @@ async function handlePlay(interaction, queryOverride) {
         throw err;
       }
     );
-    const attachSettled = music.attach(job, memberChannel, interaction.channel, valid).then(
+    const attachSettled = music.attach(job, memberChannel, interaction.channel, valid, { request }).then(
       value => {
         console.log(`[play] ${id} attached=${Date.now() - startedAt}ms`);
         return { status: 'fulfilled', value };
@@ -147,8 +148,9 @@ async function handlePlay(interaction, queryOverride) {
       const canWarm = () => {
         const q = music.get(id);
         const saved = music.saved.get(id);
-        return willPlayNow && !preparation.signal.aborted && valid() &&
-          !q?.destroyed && !q?.current && !saved?.current && !q?.paused &&
+        if (preparation.signal.aborted || !valid() || q?.destroyed) return false;
+        if (request && (!q || q.restoring) && !q?.attempt && !q?.activeResource) return true;
+        return willPlayNow && !q?.current && !saved?.current && !q?.paused &&
           !saved?.paused && !q?.tracks.length && !saved?.tracks.length;
       };
       const warm = url => createPrewarmPipeline(url, {
@@ -196,7 +198,8 @@ async function handlePlay(interaction, queryOverride) {
         if (track && !track.requestedByAvatar) track.requestedByAvatar = avatarUrl;
       }
     }
-    const info = queue.enqueue(result.tracks);
+    const info = queue.enqueue(result.tracks, { request });
+    console.log(`[play] ${id} action=${info.started ? 'start' : 'queue'} paused=${queue.paused} position=${info.position} restored=${Boolean(info.prioritized)}`);
     if (info.started) {
       if (prewarm) {
         job.signal.removeEventListener('abort', onJobAbort);
@@ -293,7 +296,7 @@ client.on(Events.InteractionCreate, async (interaction) => {
       const job = music.reserve(id, channel.id);
       try {
         await interaction.deferReply();
-        queue = await music.attach(job, channel, interaction.channel, () => interaction.member?.voice?.channelId === channel.id);
+        queue = await music.attach(job, channel, interaction.channel, () => interaction.member?.voice?.channelId === channel.id, { resume: true });
         job.signal.throwIfAborted();
         if (queue.paused && !queue.resume()) throw Error('Could not resume the session.');
         await interaction.editReply('Session restored. Preparing audio.');

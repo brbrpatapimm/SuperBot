@@ -78,7 +78,7 @@ export class MusicManager {
     return this.jobs.reserve(id, channel);
   }
 
-  async attach(job, channel, text, valid, { afk = false } = {}) {
+  async attach(job, channel, text, valid, { afk = false, request = false, resume = false } = {}) {
     const id = channel.guild.id;
     const startedAt = Date.now();
     await job.wait();
@@ -93,7 +93,7 @@ export class MusicManager {
     }
     try {
       const pendingState = fresh && this.saved.get(id);
-      if (!afk && pendingState?.current?.url && !pendingState.paused) {
+      if (!afk && !request && pendingState?.current?.url && !pendingState.paused) {
         const pendingOffset = pendingState.current.durationSec
           ? Math.max(0, Math.min(pendingState.offset || 0, pendingState.current.durationSec - 1))
           : 0;
@@ -113,11 +113,14 @@ export class MusicManager {
         q.loopMode = state.loopMode;
         q.paused = Boolean(state.paused && q.current);
         q.offset = q.current?.durationSec ? Math.max(0, Math.min(state.offset || 0, q.current.durationSec - 1)) : 0;
-        if (afk) {
-          // Joining silently must not start a saved song or spawn an audio process.
+        // Keep a saved session available until /play has a validated, acknowledged
+        // request. Never start an old decoder just to cancel it on enqueue.
+        q.restoring = !resume;
+        if (afk || request) {
           q.current ??= q.tracks.shift() ?? null;
           q.paused = Boolean(q.current);
         } else q.playNext('recovery', startedAt);
+        if (!q.current) q.restoring = false;
       }
       if (afk && !q.afk) {
         q.afk = true;
