@@ -3,6 +3,9 @@ import { noteWork, trackChild } from './cpu.js';
 import { fileURLToPath } from 'node:url';
 
 const script = fileURLToPath(new URL('./extractor.py', import.meta.url));
+// A quota-limited host may need more than 8s to import the yt-dlp zip.
+export const WORKER_START_MS = 18_000;
+export const WORKER_LOOKUP_MS = 6_000;
 
 // Never send arbitrary worker output to FFmpeg or log signed media URLs.
 export function parseAudioEntry(info) {
@@ -21,7 +24,7 @@ export function parseAudioEntry(info) {
 
 // One worker per bot. Never queue foreground playback behind another lookup.
 export class AudioExtractor {
-  constructor({ launch = spawn, timeout = 6000 } = {}) {
+  constructor({ launch = spawn, timeout = WORKER_LOOKUP_MS } = {}) {
     this.launch = launch;
     this.timeout = timeout;
     this.retryAt = 0;
@@ -38,13 +41,18 @@ export class AudioExtractor {
     this.child = child;
     this.ready = false;
     const { promise, resolve } = Promise.withResolvers();
+    this.starting = promise;
     this.finishStart = resolve;
     const failed = () => {
       if (this.child !== child) return;
       this.stop(60000);
       console.warn('[extractor] worker unavailable, using CLI');
     };
-    this.startTimer = setTimeout(failed, 30000);
+    this.startTimer = setTimeout(() => {
+      if (this.child !== child || this.ready) return;
+      console.warn(`[extractor] startup timeout after ${Date.now() - started}ms, cooldown=60s`);
+      this.stop(60000);
+    }, WORKER_START_MS);
     this.startTimer.unref();
     child.once('error', failed);
     child.once('exit', failed);
@@ -64,6 +72,7 @@ export class AudioExtractor {
       if (!this.ready && message?.ready === true) {
         clearTimeout(this.startTimer);
         this.ready = true;
+        this.starting = null;
         this.finishStart(true);
         this.finishStart = null;
         console.log(`[extractor] ready in ${Date.now() - started}ms`);
@@ -103,7 +112,10 @@ export class AudioExtractor {
     noteWork('extractor-lookup');
     const result = await new Promise(resolve => {
       const abort = () => this.stop();
-      const timer = setTimeout(() => this.stop(60000), this.timeout);
+      const timer = setTimeout(() => {
+        console.warn(`[extractor] lookup timeout after ${Date.now() - started}ms, cooldown=60s`);
+        this.stop(60000);
+      }, this.timeout);
       this.pending = entry => {
         this.pending = null;
         clearTimeout(timer);
@@ -124,6 +136,7 @@ export class AudioExtractor {
     this.ready = false;
     this.retryAt = Date.now() + delay;
     clearTimeout(this.startTimer);
+    this.starting = null;
     this.finishStart?.(false);
     this.finishStart = null;
     this.pending?.(null);

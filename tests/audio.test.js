@@ -106,6 +106,41 @@ test('Discord player switches from Ogg Opus to prewarmed inline PCM without a pa
   assert.equal(slots.used, 0);
 });
 
+test('pipe probes the actual audio once and preserves short and multi-chunk input', { skip: !available, timeout: 20000 }, async () => {
+  for (const [codec, layout, volume, offset, expected, duration] of [
+    ['libopus', 'stereo', 100, 0, 'copy', 1],
+    ['libopus', 'stereo', 100, 0, 'copy', 9],
+    ['libopus', 'mono', 100, 0, 'libopus', 1],
+    ['libopus', 'stereo', 50, 0, 'libopus', 1],
+    ['libopus', 'stereo', 100, 1, 'libopus', 2],
+    ['pcm_s16le', 'stereo', 100, 0, 'libopus', 2],
+  ]) {
+    const slots = new Slots(1);
+    const decoders = [];
+    let sources = 0;
+    const pipe = openPipeline('fixture', binary, 'local', slots, {
+      probePipeOpus: true, volume, offset,
+      launch(bin, args, opts) {
+        if (bin === 'fixture') {
+          sources++;
+          return spawn(binary, ['-v', 'error', '-f', 'lavfi', '-i', `anullsrc=r=48000:cl=${layout}`, '-t', String(duration), '-c:a', codec, '-f', codec === 'libopus' ? 'webm' : 'matroska', 'pipe:1'], opts);
+        }
+        decoders.push(args[args.indexOf('-c:a') + 1]);
+        return spawn(bin, args, opts);
+      },
+    });
+    const chunks = [];
+    try { for await (const chunk of pipe.stream) chunks.push(chunk); } finally { pipe.cleanup(); }
+    assert.equal(sources, 1);
+    assert.deepEqual(decoders, [expected]);
+    const decoded = spawnSync(binary, ['-v', 'error', '-i', 'pipe:0', '-f', 's16le', '-ar', '48000', '-ac', '2', 'pipe:1'],
+      { input: Buffer.concat(chunks), maxBuffer: 3000000, windowsHide: true });
+    assert.equal(decoded.status, 0, String(decoded.stderr));
+    assert.ok(Math.abs(decoded.stdout.length - 192000 * (duration - offset)) <= 3840, String(decoded.stdout.length));
+    assert.equal(slots.used, 0);
+  }
+});
+
 test('real FFmpeg remuxes stereo Opus at 100% and re-encodes at 50%', { skip: !available, timeout: 15000 }, async t => {
   const fixture = spawnSync(binary, ['-v', 'error', '-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo', '-t', '1', '-c:a', 'libopus', '-f', 'webm', 'pipe:1'], { windowsHide: true });
   assert.equal(fixture.status, 0, String(fixture.stderr));

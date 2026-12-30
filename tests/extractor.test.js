@@ -19,6 +19,26 @@ function setup(t, timeout = 2500, start = true) {
   return { child, worker, send: value => child.stdout.write(JSON.stringify(value) + '\n') };
 }
 
+test('slow imports survive 8 seconds and a stuck worker still backs off', async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  const { worker, child, send } = setup(t, 2500, false);
+  const first = worker.startForPlayback('fixture');
+  const shared = worker.starting;
+  t.mock.timers.tick(9500);
+  assert.equal(child.kills, 0);
+  send({ ready: true });
+  assert.equal(await first, true);
+  assert.equal(await shared, true);
+  assert.equal(worker.starting, null);
+  const stuck = setup(t, 2500, false);
+  const waiting = stuck.worker.startForPlayback('fixture');
+  t.mock.timers.tick(18000);
+  assert.equal(await waiting, false);
+  assert.equal(stuck.child.kills, 1);
+  assert.ok(stuck.worker.retryAt > Date.now());
+  assert.equal(child.kills, 0);
+});
+
 test('only first playback starts the worker and waits for readiness', async t => {
   const { worker, send, child } = setup(t, 2500, false);
   const launch = t.mock.method(worker, 'launch');

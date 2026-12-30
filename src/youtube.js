@@ -7,7 +7,7 @@ import { Slots } from './sessions.js';
 import { AudioStarts, MetadataCache } from './audio-cache.js';
 import { openPipeline } from './pipeline.js';
 import { getYtDlpCachePath, resetYtDlpCache, resolveYtDlp } from './yt-dlp.js';
-import { extractor, parseAudioEntry } from './extractor.js';
+import { extractor, parseAudioEntry, WORKER_START_MS, WORKER_LOOKUP_MS } from './extractor.js';
 import { trackChild } from './cpu.js';
 import { config } from "./config.js";
 
@@ -688,15 +688,17 @@ function getOrStartDirectAudioUrl(videoUrl, { allowYtDlpFallback = false, signal
     .then(async entry => {
       if (entry || isDirectAudioBlocked('yt-dlp')) return entry;
       const id = extractYouTubeVideoId(videoUrl);
-      if (id && workerPath && !extractor.child) {
-        const startup = AbortSignal.timeout(8000);
-        await extractor.startForPlayback(workerPath, signal ? AbortSignal.any([signal, startup]) : startup);
+      if (id && workerPath && !extractor.ready) {
+        // Share an import already in progress without giving joiners ownership of it.
+        if (extractor.starting) await awaitWithSignal(extractor.starting, signal);
+        else await extractor.startForPlayback(workerPath, signal);
       }
       if (id && extractor.ready) {
-        const warm = await extractor.lookup(id, signal);
-        if (warm) return warm;
+        // After a worker miss, go straight to the playable pipe. A CLI URL
+        // probe would repeat the same extraction before the pipe can start.
+        if (!extractor.pending && Date.now() >= extractor.retryAt) return extractor.lookup(id, signal);
       }
-      if (!allowYtDlpFallback || signal?.aborted) return null;
+      if (workerPath || !allowYtDlpFallback || signal?.aborted) return null;
       const release = searches.take();
       try {
         const ytDlp = await resolveYtDlp();
@@ -744,12 +746,12 @@ function awaitWithSignal(promise, signal) {
 async function resolveDirectAudioUrl(videoUrl, signal, offset, toolPath) {
   // Only the managed Linux zip application can be imported by extractor.py.
   const workerPath = process.platform === 'linux' && process.env.YTDLP_WORKER !== '0' &&
-    toolPath === getYtDlpCachePath('yt-dlp') && !extractor.child && Date.now() >= extractor.retryAt
+    toolPath === getYtDlpCachePath('yt-dlp') && !extractor.ready && Date.now() >= extractor.retryAt
     ? toolPath : null;
   // For long seeks a seekable HTTPS input avoids decoding the whole prefix.
   const seek = offset >= 30;
-  // Reserve up to 8s for a cold import in addition to the normal lookup budget.
-  const budget = AbortSignal.timeout(workerPath ? 14200 : seek ? 6000 : extractor.ready ? 6200 : 1000);
+  const lookupMs = workerPath || extractor.ready ? WORKER_LOOKUP_MS + 200 : seek ? 6000 : 1000;
+  const budget = AbortSignal.timeout((workerPath ? WORKER_START_MS : 0) + lookupMs);
   const bounded = signal ? AbortSignal.any([signal, budget]) : budget;
   try {
     return await awaitWithSignal(getOrStartDirectAudioUrl(videoUrl, {
@@ -808,6 +810,7 @@ function launchStream(ytDlp, binary, videoUrl, directEntry, pipelineOptions) {
     highWaterMark: config.inlineVolume ? 256 * 1024 : 32 * 1024,
     ...pipelineOptions,
     directOpus: directEntry?.opus === true,
+    probePipeOpus: true,
     directFetcher: (process.env.DIRECT_TRANSPORT === 'ffmpeg' || typeof globalThis.fetch !== 'function')
       ? null
       : (targetUrl, fetchOpts) => globalThis.fetch(targetUrl, fetchOpts),

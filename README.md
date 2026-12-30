@@ -68,7 +68,8 @@ Filter the console for `[perf] cpu`. Samples run every two seconds. A log appear
 
 ### Audio and storage settings
 
-- `YTDLP_WORKER` (default `1`) starts one reusable Python helper on demand for the managed Linux `data/bin/yt-dlp` zip application. The first request may wait up to 8 seconds for startup and 6 seconds for lookup. Other requests can use the CLI while the helper is busy. Set to `0` to save RAM. Signed URLs stay in memory for up to 10 minutes with an expiry margin, or 90 seconds without an expiry.
+- `YTDLP_WORKER` (default `1`) starts one reusable Python helper on demand for the managed Linux `data/bin/yt-dlp` zip application. Playback requests share up to 18 seconds of helper startup time, with 6 seconds for lookup. Other requests can use the CLI during a busy lookup. Set to `0` to save RAM. Signed URLs stay in memory for up to 10 minutes with an expiry margin, or 90 seconds without an expiry.
+- At 100% volume without seeking or inline volume, the yt-dlp pipe inspects up to 4 KiB for stereo 48 kHz Opus before starting FFmpeg. The `[pipeline]` log reports `audio=copy`, `audio=encode` or `audio=pcm`. Unknown headers use encoding.
 - `PREWARM_AUDIO` defaults to `0` for URL-only preparation. Set to `1` to allow a second audio pipeline near the end of a track.
 - `INNERTUBE_DIRECT` (default `0`) enables direct InnerTube audio when set to `1`. Leave it off on hosts that return HTTP 403 for those streams. Metadata lookup still uses InnerTube.
 - `INLINE_VOLUME` (default `0`) enables immediate volume changes with `1`. This uses PCM and software encoding, so check CPU usage before enabling it on a shared host. At `0`, changes apply on the next track and compatible direct stereo Opus streams can bypass encoding at 100% volume without seeking.

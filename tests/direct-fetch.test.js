@@ -72,6 +72,7 @@ test('openPipeline falls back to yt-dlp pipe and logs signal when direct copyOpu
       status: 200,
       body: Readable.toWeb(new PassThrough()),
     }),
+    probePipeOpus: true,
     onDirectFailure: info => directFailures.push(info),
     onLog: msg => logs.push(msg),
     launch: (cmd, args) => {
@@ -99,9 +100,39 @@ test('openPipeline falls back to yt-dlp pipe and logs signal when direct copyOpu
   for await (const chunk of pipe.stream) chunks.push(chunk);
   assert.equal(Buffer.concat(chunks).toString(), 'ytdlp-audio');
   assert.equal(directFailures.length, 1);
+  assert.equal(calls.length, 3);
+  assert.ok(calls[2].args.includes('libopus')); // The failed direct URL's metadata is stale.
   assert.equal(directFailures[0].line, 'signal SIGSEGV');
   assert.ok(logs.some(line => line.includes('signal SIGSEGV')));
   assert.equal(pipe.getStats().mode, 'pipe');
+});
+
+test('pipe probing retries an empty 403 and aborts before launching a decoder', async () => {
+  const slots = new Slots(1);
+  const controller = new AbortController();
+  const children = [];
+  const pipe = openPipeline('source', 'decoder', 'fixture', slots, {
+    probePipeOpus: true, signal: controller.signal, playerClients: ['first', 'second'], retryDelayMs: 1,
+    onLog() {}, launch(bin) {
+      const child = fakeChild();
+      children.push({ bin, child });
+      return child;
+    },
+  });
+  const first = children[0].child;
+  first.stderr.write('HTTP Error 403');
+  first.stdout.end();
+  first.emit('close', 1);
+  await new Promise(resolve => setTimeout(resolve, 20));
+  assert.deepEqual(children.map(c => c.bin), ['source', 'source']);
+  const second = children[1].child;
+  second.stdout.write(Buffer.alloc(16));
+  controller.abort();
+  second.stdout.end();
+  await pipe.ready;
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(children.length, 2);
+  assert.equal(slots.used, 0);
 });
 
 test('noteDirectAudioFailure applies 3m cooldown on signal/exit null and 10m on 403', () => {
